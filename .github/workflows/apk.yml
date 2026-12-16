@@ -18,4 +18,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" spotify-auto.apk --target "$GITHUB_SHA" --title "Spotify Auto (build ${{ github.run_number }})" --notes "Primeira versão: tocando agora, controles, curtir e aleatório."
+          gh release create "build-${{ github.run_number }}" spotify-auto.apk --target "$GITHUB_SHA" --title "Spotify Auto (build ${{ github.run_number }})" --notes "v0.2: correções de pause e 404, visual novo, playlists, curtidas, busca e adicionar à playlist."
