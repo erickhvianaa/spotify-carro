@@ -26,15 +26,24 @@ public class MainActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Spotify sp;
-    private ImageView bg, cover, play, shuffle, heart;
+    private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
+    private String repeatMode = "off";
+    private boolean seeking;
+    private long holdSeek, holdRepeat;
+    private final ExecutorService images = Executors.newFixedThreadPool(2);
+    private final android.util.LruCache<String, Bitmap> thumbs = new android.util.LruCache<String, Bitmap>(6 * 1024 * 1024) {
+        @Override protected int sizeOf(String k, Bitmap b) { return b.getByteCount(); }
+    };
     private TextView title, artist, status, action, source, elapsed, remaining, panelTitle;
     private ProgressBar bar;
     private View player;
     private LinearLayout panel, searchBar, list;
     private EditText query;
     private Runnable back;
-    private int h, panelToken;
+    private int h;
+    private volatile int panelToken;
     private volatile String uri, device, me;
+    private String uriShown;
     private String coverUrl;
     private boolean playing, shuffling, liked, visible, hasTrack;
     private long pausedUntil, progress, duration, tickAt;
@@ -51,7 +60,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (!visible) return;
             long now = SystemClock.elapsedRealtime();
-            if (playing) progress = Math.min(duration, progress + now - tickAt);
+            if (playing && !seeking) progress = Math.min(duration, progress + now - tickAt);
             tickAt = now;
             drawTime();
             ui.postDelayed(this, 500);
@@ -116,6 +125,11 @@ public class MainActivity extends Activity {
         bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
         bg.setColorFilter(0x70000000, PorterDuff.Mode.SRC_ATOP);
         root.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+        bgNext = new ImageView(this);
+        bgNext.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bgNext.setColorFilter(0x70000000, PorterDuff.Mode.SRC_ATOP);
+        bgNext.setAlpha(0f);
+        root.addView(bgNext, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -126,6 +140,7 @@ public class MainActivity extends Activity {
         cb.setColor(0x22FFFFFF); cb.setCornerRadius(h * .035f);
         cover.setBackground(cb);
         cover.setClipToOutline(true);
+        cover.setCameraDistance(12000 * getResources().getDisplayMetrics().density);
         row.addView(cover, new LinearLayout.LayoutParams(size, size));
 
         LinearLayout col = new LinearLayout(this);
@@ -137,6 +152,8 @@ public class MainActivity extends Activity {
         top.setGravity(Gravity.CENTER_VERTICAL);
         source = text(h * .032f, 0xFF1ED760, 1);
         top.addView(source, new LinearLayout.LayoutParams(0, -2, 1));
+        heart = button(R.drawable.ic_heart_off, small, sg, v -> toggleLike());
+        top.addView(heart, new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_search, small, sg, v -> showSearch()), new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_library, small, sg, v -> showLibrary()), new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_add, small, sg, v -> showAdd()), new LinearLayout.LayoutParams(small, small));
@@ -157,9 +174,33 @@ public class MainActivity extends Activity {
             new android.graphics.drawable.ClipDrawable(fill, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL)});
         ld.setId(0, android.R.id.background); ld.setId(1, android.R.id.progress);
         bar.setProgressDrawable(ld);
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, Math.max(dp(5), h / 70));
-        bp.setMargins(0, h / 25, 0, h / 80);
-        col.addView(bar, bp);
+        FrameLayout seek = new FrameLayout(this);
+        seek.addView(bar, new FrameLayout.LayoutParams(-1, Math.max(dp(5), h / 70), Gravity.CENTER_VERTICAL));
+        seek.setOnTouchListener((v, e) -> {
+            if (!hasTrack || duration <= 0) return false;
+            int a = e.getActionMasked();
+            long pos = (long) (duration * Math.max(0f, Math.min(1f, e.getX() / Math.max(1, v.getWidth()))));
+            if (a == MotionEvent.ACTION_DOWN) {
+                seeking = true;
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+                bar.animate().scaleY(1.9f).setDuration(120);
+            }
+            if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) { progress = pos; drawTime(); }
+            if (a == MotionEvent.ACTION_UP) {
+                seeking = false;
+                progress = Math.min(pos, Math.max(0, duration - 1000));
+                tickAt = SystemClock.elapsedRealtime();
+                holdSeek = tickAt + 4500;
+                drawTime();
+                command("PUT", "/me/player/seek?position_ms=" + progress, null, 0);
+            }
+            if (a == MotionEvent.ACTION_CANCEL) seeking = false;
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) bar.animate().scaleY(1f).setDuration(120);
+            return true;
+        });
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, (int) (h * .1f));
+        bp.topMargin = h / 120;
+        col.addView(seek, bp);
         LinearLayout times = new LinearLayout(this);
         elapsed = text(h * .03f, 0x80FFFFFF, 1);
         remaining = text(h * .03f, 0x80FFFFFF, 1);
@@ -177,12 +218,16 @@ public class MainActivity extends Activity {
             command("PUT", "/me/player/shuffle?state=" + shuffling, null, 0);
         });
         play = button(R.drawable.ic_play, cell, (int) (h * .125f), v -> togglePlay());
-        heart = button(R.drawable.ic_heart_off, cell, (int) (h * .065f), v -> toggleLike());
+        repeat = button(R.drawable.ic_repeat, cell, (int) (h * .065f), v -> {
+            repeatMode = repeatMode.equals("off") ? "track" : repeatMode.equals("track") ? "context" : "off";
+            holdRepeat = SystemClock.elapsedRealtime() + 6000; paint();
+            command("PUT", "/me/player/repeat?state=" + repeatMode, null, 0);
+        });
         slot(c, shuffle, cell);
         slot(c, button(R.drawable.ic_prev, cell, (int) (h * .105f), v -> command("POST", "/me/player/previous", null, KeyEvent.KEYCODE_MEDIA_PREVIOUS)), cell);
         slot(c, play, cell);
         slot(c, button(R.drawable.ic_next, cell, (int) (h * .105f), v -> command("POST", "/me/player/next", null, KeyEvent.KEYCODE_MEDIA_NEXT)), cell);
-        slot(c, heart, cell);
+        slot(c, repeat, cell);
         col.addView(c, new LinearLayout.LayoutParams(-1, -2));
         row.addView(col, new LinearLayout.LayoutParams(0, size, 1));
         player = row;
@@ -210,6 +255,7 @@ public class MainActivity extends Activity {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(0xF2101012);
         panel.setClickable(true);
+        panel.setFocusableInTouchMode(true);
         panel.setVisibility(View.GONE);
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -348,6 +394,7 @@ public class MainActivity extends Activity {
             final Boolean lk = like;
             boolean isPlaying = j.optBoolean("is_playing"), sh = j.optBoolean("shuffle_state");
             long pr = j.optLong("progress_ms"), du = t.optLong("duration_ms");
+            String rep = j.optString("repeat_state", "off");
             String name = t.optString("name"), who = artists(t);
             ui.post(() -> {
                 uri = newUri; hasTrack = true;
@@ -358,7 +405,9 @@ public class MainActivity extends Activity {
                     playing = isPlaying;
                 }
                 if (now > holdShuffle || sh == shuffling) { holdShuffle = 0; shuffling = sh; }
-                if (holdPlay == 0 || playing) { progress = pr; tickAt = now; }
+                if (now > holdRepeat || rep.equals(repeatMode)) { holdRepeat = 0; repeatMode = rep; }
+                if (!newUri.equals(uriShown)) { uriShown = newUri; holdSeek = 0; }
+                if (!seeking && now > holdSeek && (holdPlay == 0 || playing)) { progress = pr; tickAt = now; }
                 duration = du;
                 title.setText(name); artist.setText(who);
                 player.setVisibility(View.VISIBLE);
@@ -373,7 +422,7 @@ public class MainActivity extends Activity {
                 if (bm == null) return;
                 coverUrl = img;
                 Bitmap blurred = blur(bm);
-                ui.post(() -> { cover.setImageBitmap(bm); bg.setImageBitmap(blurred); });
+                ui.post(() -> showCover(bm, blurred));
             }
         } catch (Exception e) {
             ui.post(() -> {
@@ -381,6 +430,26 @@ public class MainActivity extends Activity {
                 else if (!hasTrack) message("Sem conexão. Confira a internet do carro.", null, null);
             });
         }
+    }
+
+    private void showCover(Bitmap bm, Bitmap blurred) {
+        cover.animate().cancel();
+        bgNext.animate().cancel();
+        if (cover.getDrawable() == null || !visible) {
+            cover.setRotationY(0);
+            cover.setImageBitmap(bm); bg.setImageBitmap(blurred); bgNext.setAlpha(0f);
+            return;
+        }
+        cover.animate().rotationY(90).setDuration(230).withEndAction(() -> {
+            cover.setImageBitmap(bm);
+            cover.setRotationY(-90);
+            cover.animate().rotationY(0).setDuration(280);
+        });
+        bgNext.setImageBitmap(blurred);
+        bgNext.setAlpha(0f);
+        bgNext.animate().alpha(1f).setDuration(750).withEndAction(() -> {
+            bg.setImageBitmap(blurred); bgNext.setAlpha(0f);
+        });
     }
 
     private void remember(String id) {
@@ -416,6 +485,8 @@ public class MainActivity extends Activity {
         heart.setImageResource(liked ? R.drawable.ic_heart : R.drawable.ic_heart_off);
         heart.setColorFilter(liked ? 0xFFFA2D48 : Color.WHITE);
         shuffle.setColorFilter(shuffling ? 0xFF1ED760 : 0x99FFFFFF);
+        repeat.setImageResource(repeatMode.equals("track") ? R.drawable.ic_repeat_one : R.drawable.ic_repeat);
+        repeat.setColorFilter(repeatMode.equals("off") ? 0x99FFFFFF : 0xFF1ED760);
         drawTime();
     }
 
@@ -475,7 +546,13 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void hideKeyboard() {
+        ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+            .hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
+        query.clearFocus();
+    }
     private int open(String name, boolean search, Runnable onBack) {
+        hideKeyboard();
         panel.setVisibility(View.VISIBLE);
         panelTitle.setText(name);
         searchBar.setVisibility(search ? View.VISIBLE : View.GONE);
@@ -483,30 +560,83 @@ public class MainActivity extends Activity {
         back = onBack;
         return ++panelToken;
     }
-    private void close() { panel.setVisibility(View.GONE); panelToken++; }
+    private void close() { hideKeyboard(); panel.setVisibility(View.GONE); panelToken++; }
 
-    private View item(String main, String sub, Runnable r) {
+    private View item(String main, String sub, Runnable r) { return item(main, sub, null, r); }
+    private View item(String main, String sub, String image, Runnable r) {
         LinearLayout v = new LinearLayout(this);
-        v.setOrientation(LinearLayout.VERTICAL);
         v.setGravity(Gravity.CENTER_VERTICAL);
-        v.setPadding(h / 25, h / 60, h / 25, h / 60);
+        v.setPadding(h / 50, h / 60, h / 25, h / 60);
         v.setMinimumHeight((int) (h * .14f));
         GradientDrawable d = new GradientDrawable();
         d.setColor(0x14FFFFFF); d.setCornerRadius(h * .03f);
         v.setBackground(d);
+        if (image != null) {
+            ImageView pic = new ImageView(this);
+            pic.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            GradientDrawable pb = new GradientDrawable();
+            pb.setColor(0x1FFFFFFF); pb.setCornerRadius(h * .02f);
+            pic.setBackground(pb);
+            pic.setClipToOutline(true);
+            int side = (int) (h * .125f);
+            v.addView(pic, new LinearLayout.LayoutParams(side, side));
+            if (!image.isEmpty()) thumb(pic, image, panelToken);
+        }
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(h / 40, 0, 0, 0);
         TextView a = text(h * .044f, Color.WHITE, 1);
         a.setText(main);
-        v.addView(a);
+        words.addView(a);
         if (sub != null && !sub.isEmpty()) {
             TextView s = text(h * .032f, 0x99FFFFFF, 1);
             s.setText(sub);
-            v.addView(s);
+            words.addView(s);
         }
+        v.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         v.setOnClickListener(x -> r.run());
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.bottomMargin = h / 60;
         list.addView(v, p);
         return v;
+    }
+    private static String art(JSONObject o) {
+        JSONObject al = o.optJSONObject("album");
+        JSONArray im = (al != null ? al : o).optJSONArray("images");
+        if (im == null || im.length() == 0) return "";
+        for (int k = im.length() - 1; k >= 0; k--) {
+            JSONObject x = im.optJSONObject(k);
+            if (x != null && x.optInt("width", 0) >= 120) return x.optString("url");
+        }
+        JSONObject first = im.optJSONObject(0);
+        return first == null ? "" : first.optString("url");
+    }
+    private void thumb(ImageView target, String url, int token) {
+        Bitmap hit = thumbs.get(url);
+        if (hit != null) { target.setImageBitmap(hit); return; }
+        images.execute(() -> {
+            if (token != panelToken) return;
+            try {
+                URLConnection c = new URL(url).openConnection();
+                c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] buf = new byte[4096]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                byte[] data = out.toByteArray();
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                o.inSampleSize = 1;
+                while (Math.min(o.outWidth, o.outHeight) / (o.inSampleSize * 2) >= h * .125f) o.inSampleSize *= 2;
+                o.inJustDecodeBounds = false;
+                Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                if (bm == null) return;
+                thumbs.put(url, bm);
+                ui.post(() -> target.setImageBitmap(bm));
+            } catch (Exception ignored) { }
+        });
     }
     private void note(String s) {
         TextView t = text(h * .04f, 0x99FFFFFF, 4);
@@ -568,7 +698,7 @@ public class MainActivity extends Activity {
                 JSONObject p = a.optJSONObject(k);
                 if (p == null) continue;
                 String id = p.getString("id"), name = p.optString("name"), u = p.getString("uri");
-                item(name, null, () -> showPlaylist(id, name, u));
+                item(name, null, art(p), () -> showPlaylist(id, name, u));
             }
             if (!j.isNull("next")) playlists(token, offset + 50);
         });
@@ -590,7 +720,7 @@ public class MainActivity extends Activity {
                 if (s == null) continue;
                 int idx = uris.size();
                 uris.add(s.getString("uri"));
-                item(s.optString("name"), artists(s), () -> playUris(uris, idx));
+                item(s.optString("name"), artists(s), art(s), () -> playUris(uris, idx));
             }
             if (!j.isNull("next")) {
                 View[] more = new View[1];
@@ -616,7 +746,7 @@ public class MainActivity extends Activity {
                 if (s == null && row != null) s = row.optJSONObject("track");
                 if (s == null || !s.has("uri")) continue;
                 String u = s.getString("uri");
-                item(s.optString("name"), artists(s), () -> playContext(context, u));
+                item(s.optString("name"), artists(s), art(s), () -> playContext(context, u));
             }
             if (!j.isNull("next")) {
                 View[] more = new View[1];
@@ -644,7 +774,7 @@ public class MainActivity extends Activity {
                 if (s == null) continue;
                 int idx = uris.size();
                 uris.add(s.getString("uri"));
-                item(s.optString("name"), artists(s), () -> playUris(uris, idx));
+                item(s.optString("name"), artists(s), art(s), () -> playUris(uris, idx));
             }
         });
     }
@@ -681,7 +811,7 @@ public class MainActivity extends Activity {
                 JSONObject o = p.optJSONObject("owner");
                 if (!p.optBoolean("collaborative") && (o == null || !o.optString("id").equals(me))) continue;
                 String id = p.getString("id"), name = p.optString("name");
-                item(name, null, () -> { close(); io.execute(() -> addTo(id, name, song)); });
+                item(name, null, art(p), () -> { close(); io.execute(() -> addTo(id, name, song)); });
             }
             if (!j.isNull("next")) targets(token, offset + 50, song);
         });
