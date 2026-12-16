@@ -24,7 +24,10 @@ import java.util.concurrent.*;
 public class MainActivity extends Activity {
     private static final int VOICE = 7;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService cmd = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile String localDevice, lastContext;
+    private int playSeq;
     private Spotify sp;
     private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
     private String repeatMode = "off";
@@ -71,6 +74,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         sp = new Spotify(getSharedPreferences("spotify", MODE_PRIVATE));
         device = getSharedPreferences("spotify", MODE_PRIVATE).getString("device", null);
+        localDevice = getSharedPreferences("spotify", MODE_PRIVATE).getString("local", null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         build();
         callback(getIntent());
@@ -224,9 +228,9 @@ public class MainActivity extends Activity {
             command("PUT", "/me/player/repeat?state=" + repeatMode, null, 0);
         });
         slot(c, shuffle, cell);
-        slot(c, button(R.drawable.ic_prev, cell, (int) (h * .105f), v -> command("POST", "/me/player/previous", null, KeyEvent.KEYCODE_MEDIA_PREVIOUS)), cell);
+        slot(c, button(R.drawable.ic_prev, cell, (int) (h * .105f), v -> skip("/me/player/previous", KeyEvent.KEYCODE_MEDIA_PREVIOUS)), cell);
         slot(c, play, cell);
-        slot(c, button(R.drawable.ic_next, cell, (int) (h * .105f), v -> command("POST", "/me/player/next", null, KeyEvent.KEYCODE_MEDIA_NEXT)), cell);
+        slot(c, button(R.drawable.ic_next, cell, (int) (h * .105f), v -> skip("/me/player/next", KeyEvent.KEYCODE_MEDIA_NEXT)), cell);
         slot(c, repeat, cell);
         col.addView(c, new LinearLayout.LayoutParams(-1, -2));
         row.addView(col, new LinearLayout.LayoutParams(0, size, 1));
@@ -380,6 +384,23 @@ public class MainActivity extends Activity {
             JSONObject j = new JSONObject(r.body);
             JSONObject d = j.optJSONObject("device");
             if (d != null && !d.isNull("id")) remember(d.optString("id"));
+            if (d != null && !d.isNull("id") && j.optBoolean("is_playing") && audio().isMusicActive()) {
+                String id = d.optString("id");
+                if (!id.equals(localDevice)) {
+                    localDevice = id;
+                    getSharedPreferences("spotify", MODE_PRIVATE).edit().putString("local", id).apply();
+                }
+            }
+            JSONObject cx = j.optJSONObject("context");
+            String ctx = cx == null ? null : cx.optString("uri", null);
+            if (ctx != null && !ctx.equals(lastContext)) {
+                lastContext = ctx;
+                if (ctx.contains(":playlist:")) {
+                    android.content.SharedPreferences u = getSharedPreferences("usage", MODE_PRIVATE);
+                    String key = ctx.substring(ctx.lastIndexOf(':') + 1);
+                    u.edit().putInt(key, u.getInt(key, 0) + 1).apply();
+                }
+            }
             JSONObject t = j.optJSONObject("item");
             if (t == null) return;
             String newUri = t.getString("uri");
@@ -452,6 +473,15 @@ public class MainActivity extends Activity {
         });
     }
 
+    private AudioManager audio() { return (AudioManager) getSystemService(AUDIO_SERVICE); }
+    private void mediaKey(int key) {
+        audio().dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        audio().dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+    }
+    private void refreshSoon() {
+        for (int ms : new int[]{350, 1100, 2200}) ui.postDelayed(() -> io.execute(this::refresh), ms);
+    }
+
     private void remember(String id) {
         if (id.isEmpty() || id.equals(device)) return;
         device = id;
@@ -492,15 +522,36 @@ public class MainActivity extends Activity {
 
     private void togglePlay() {
         playing = !playing; holdPlay = SystemClock.elapsedRealtime() + 8000; paint();
-        command("PUT", playing ? "/me/player/play" : "/me/player/pause", null,
-            playing ? KeyEvent.KEYCODE_MEDIA_PLAY : KeyEvent.KEYCODE_MEDIA_PAUSE);
+        int seq = ++playSeq;
+        boolean want = playing;
+        String path = want ? "/me/player/play" : "/me/player/pause";
+        int key = want ? KeyEvent.KEYCODE_MEDIA_PLAY : KeyEvent.KEYCODE_MEDIA_PAUSE;
+        if (device != null && device.equals(localDevice)) {
+            mediaKey(key);
+            refreshSoon();
+            ui.postDelayed(() -> cmd.execute(() -> {
+                try {
+                    Spotify.Res r = sp.api("GET", "/me/player", null);
+                    if (seq != playSeq) return;
+                    if (r.code == 204 || (r.ok() && new JSONObject(r.body).optBoolean("is_playing") != want))
+                        withDevice("PUT", path, null);
+                } catch (Exception ignored) { }
+            }), 2500);
+        } else command("PUT", path, null, key);
+    }
+    private void skip(String path, int key) {
+        progress = 0; tickAt = SystemClock.elapsedRealtime(); drawTime();
+        if (playing && device != null && device.equals(localDevice)) {
+            mediaKey(key);
+            refreshSoon();
+        } else command("POST", path, null, key);
     }
     private void toggleLike() {
         String target = uri;
         if (target == null) return;
         liked = !liked; paint();
         boolean want = liked;
-        io.execute(() -> {
+        cmd.execute(() -> {
             boolean ok = false;
             try { ok = sp.api(want ? "PUT" : "DELETE", "/me/library?uris=" + Uri.encode(target), null).ok(); }
             catch (Exception ignored) { }
@@ -529,20 +580,18 @@ public class MainActivity extends Activity {
     }
 
     private void command(String method, String path, String json, int key) {
-        io.execute(() -> {
+        cmd.execute(() -> {
             try {
                 Spotify.Res r = withDevice(method, path, json);
                 if (r.code == 404 && key != 0) {
-                    AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-                    am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
-                    am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+                    mediaKey(key);
                 } else if (r.code == 404) {
                     toast("O Spotify está dormindo. Abra ele uma vez e volte aqui.");
                 } else if (!r.ok() && r.code != 403) {
                     toast("O Spotify não respondeu (" + r.code + ")");
                 }
             } catch (Exception e) { toast("Sem conexão"); }
-            ui.postDelayed(() -> io.execute(this::refresh), 900);
+            ui.post(this::refreshSoon);
         });
     }
 
@@ -686,22 +735,87 @@ public class MainActivity extends Activity {
 
     private void showLibrary() {
         int t = open("Minhas músicas", false, this::close);
-        item("♥  Músicas curtidas", null, this::showLiked);
-        playlists(t, 0);
+        note("Carregando…");
+        playlists(t, 0, new ArrayList<>());
     }
-    private void playlists(int token, int offset) {
+    private void playlists(int token, int offset, List<JSONObject> all) {
         get(token, "/me/playlists?limit=50&offset=" + offset, r -> {
-            if (!r.ok()) { note("Não consegui carregar as playlists (" + r.code + ")."); return; }
+            if (!r.ok()) {
+                list.removeAllViews();
+                item("♥  Músicas curtidas", null, this::showLiked);
+                note("Não consegui carregar as playlists (" + r.code + ").");
+                return;
+            }
             JSONObject j = new JSONObject(r.body);
             JSONArray a = j.getJSONArray("items");
             for (int k = 0; k < a.length(); k++) {
                 JSONObject p = a.optJSONObject(k);
-                if (p == null) continue;
-                String id = p.getString("id"), name = p.optString("name"), u = p.getString("uri");
-                item(name, null, art(p), () -> showPlaylist(id, name, u));
+                if (p != null && p.has("id") && p.has("uri")) all.add(p);
             }
-            if (!j.isNull("next")) playlists(token, offset + 50);
+            if (!j.isNull("next")) { playlists(token, offset + 50, all); return; }
+            android.content.SharedPreferences u = getSharedPreferences("usage", MODE_PRIVATE);
+            Collections.sort(all, (x, y) -> u.getInt(y.optString("id"), 0) - u.getInt(x.optString("id"), 0));
+            list.removeAllViews();
+            int top = Math.min(5, all.size());
+            LinearLayout line = null;
+            for (int k = 0; k <= top; k++) {
+                if (k % 3 == 0) {
+                    line = new LinearLayout(this);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, (int) (h * .17f));
+                    lp.bottomMargin = h / 50;
+                    list.addView(line, lp);
+                }
+                View c;
+                if (k == 0) c = card("Músicas curtidas", null, this::showLiked);
+                else {
+                    JSONObject p = all.get(k - 1);
+                    String id = p.optString("id"), name = p.optString("name"), uri = p.optString("uri");
+                    c = card(name, art(p), () -> showPlaylist(id, name, uri));
+                }
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -1, 1);
+                if (k % 3 != 2) cp.rightMargin = h / 50;
+                line.addView(c, cp);
+            }
+            for (int k = (top + 1) % 3; k != 0 && k < 3; k++) {
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, -1, 1);
+                if (k != 2) cp.rightMargin = h / 50;
+                line.addView(new View(this), cp);
+            }
+            if (all.size() > top) note("Outras playlists");
+            for (int k = top; k < all.size(); k++) {
+                JSONObject p = all.get(k);
+                String id = p.optString("id"), name = p.optString("name"), uri = p.optString("uri");
+                item(name, null, art(p), () -> showPlaylist(id, name, uri));
+            }
         });
+    }
+    private View card(String name, String image, Runnable r) {
+        LinearLayout v = new LinearLayout(this);
+        v.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0x1FFFFFFF); d.setCornerRadius(h * .03f);
+        v.setBackground(d);
+        v.setClipToOutline(true);
+        int side = (int) (h * .17f);
+        ImageView pic = new ImageView(this);
+        if (image == null) {
+            pic.setImageResource(R.drawable.ic_heart);
+            int pad = side / 4;
+            pic.setPadding(pad, pad, pad, pad);
+            pic.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xFF4A19F0, 0xFF8FB8AE}));
+        } else {
+            pic.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            pic.setBackgroundColor(0x1FFFFFFF);
+            if (!image.isEmpty()) thumb(pic, image, panelToken);
+        }
+        v.addView(pic, new LinearLayout.LayoutParams(side, side));
+        TextView t = text(h * .036f, Color.WHITE, 2);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setText(name);
+        t.setPadding(h / 45, 0, h / 60, 0);
+        v.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+        v.setOnClickListener(x -> r.run());
+        return v;
     }
 
     private void showLiked() {

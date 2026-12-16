@@ -74,10 +74,12 @@ final class Spotify {
     }
 
     Res api(String method, String path, String json) throws Exception {
-        if (System.currentTimeMillis() > p.getLong("expires", 0))
-            token(new Uri.Builder().appendQueryParameter("grant_type", "refresh_token")
-                .appendQueryParameter("refresh_token", p.getString("refresh", ""))
-                .appendQueryParameter("client_id", CLIENT));
+        synchronized (this) {
+            if (System.currentTimeMillis() > p.getLong("expires", 0))
+                token(new Uri.Builder().appendQueryParameter("grant_type", "refresh_token")
+                    .appendQueryParameter("refresh_token", p.getString("refresh", ""))
+                    .appendQueryParameter("client_id", CLIENT));
+        }
         Res r = http(method, "https://api.spotify.com/v1" + path, p.getString("access", ""), "application/json", json);
         if (r.code == 401) p.edit().putLong("expires", 0).commit();
         return r;
