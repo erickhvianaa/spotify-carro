@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     private volatile boolean btMode;
     private android.media.session.MediaController bt;
     private String btKey;
+    private long btPos = -1, btStamp = -1, btTrackAt;
     private Spotify sp;
     private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
     private String repeatMode = "off";
@@ -535,13 +536,28 @@ public class MainActivity extends Activity {
         boolean was = playing;
         if (SystemClock.elapsedRealtime() > holdPlay) playing = btPlaying;
         duration = m == null ? 0 : Math.max(0, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
-        android.media.session.PlaybackState st = found.getPlaybackState();
-        if (st != null && !seeking && st.getPosition() >= 0) {
-            long pos = st.getPosition();
-            if (btPlaying && st.getLastPositionUpdateTime() > 0) pos += SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime();
-            progress = duration > 0 ? Math.min(pos, duration) : pos;
-        }
         String key = name + "|" + who;
+        android.media.session.PlaybackState st = found.getPlaybackState();
+        long now = SystemClock.elapsedRealtime();
+        boolean newTrack = !entering && !key.equals(btKey);
+        if (entering) { btPos = -1; btStamp = -1; btTrackAt = 0; }
+        if (newTrack) {
+            progress = 0; tickAt = now; btTrackAt = now; holdSeek = 0;
+            if (st != null) { btPos = st.getPosition(); btStamp = st.getLastPositionUpdateTime(); }
+        } else if (st != null && !seeking && now > holdSeek && st.getPosition() >= 0
+                && (st.getPosition() != btPos || st.getLastPositionUpdateTime() != btStamp)) {
+            btPos = st.getPosition(); btStamp = st.getLastPositionUpdateTime();
+            long pos = btPos;
+            if (btPlaying && btStamp > 0 && btStamp <= now) {
+                float speed = st.getPlaybackSpeed() > 0 ? st.getPlaybackSpeed() : 1f;
+                pos += (long) ((now - btStamp) * speed);
+            }
+            boolean stale = btTrackAt > 0 && now - btTrackAt < 15000 && pos > now - btTrackAt + 4000;
+            if (!stale) {
+                progress = duration > 0 ? Math.min(pos, duration) : pos;
+                tickAt = now;
+            }
+        }
         if (entering || !key.equals(btKey)) {
             btKey = key;
             title.setText(name); artist.setText(who);
