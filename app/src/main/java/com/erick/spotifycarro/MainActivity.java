@@ -34,6 +34,8 @@ public class MainActivity extends Activity {
     private String btKey;
     private long btPos = -1, btStamp = -1, btTrackAt, btNextTry;
     private boolean btPlaceholder, inSetup;
+    private volatile int radioSeq;
+    private final ExecutorService radio = Executors.newSingleThreadExecutor();
     private final Runnable live = () -> {
         if (this.panel.getVisibility() != View.VISIBLE || this.searchBar.getVisibility() != View.VISIBLE) return;
         String q = this.query.getText().toString().trim();
@@ -1082,6 +1084,7 @@ public class MainActivity extends Activity {
     }
 
     private void start(JSONObject body) {
+        radioSeq++;
         close();
         if (btMode) { if (bt != null) bt.getTransportControls().pause(); leaveBluetooth(); }
         panelMessageOff();
@@ -1199,7 +1202,6 @@ public class MainActivity extends Activity {
             try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
             catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
         });
-        item("3.  Músicas parecidas", "Abre o Spotify: em Configurações, ative Reprodução automática", this::openSpotify);
         item(bl && over ? "Tudo pronto, começar" : "Fazer depois", null, this::finishSetup);
     }
     private void finishSetup() {
@@ -1338,12 +1340,97 @@ public class MainActivity extends Activity {
             for (int k = 0; k < a.length(); k++) {
                 JSONObject s = a.optJSONObject(k);
                 if (s == null) continue;
-                String u = s.getString("uri");
-                // Só a faixa escolhida: a Reprodução automática do Spotify continua com músicas parecidas.
-                item(s.optString("name"), artists(s), art(s), () -> playUris(Collections.singletonList(u), 0));
+                String u = s.getString("uri"), songName = s.optString("name");
+                JSONArray as = s.optJSONArray("artists");
+                JSONObject a0 = as == null ? null : as.optJSONObject(0);
+                String mainArtist = a0 == null ? "" : a0.optString("name");
+                item(songName, artists(s), art(s), () -> {
+                    playUris(Collections.singletonList(u), 0);
+                    int seq = radioSeq;
+                    radio.execute(() -> buildRadio(seq, u, songName, mainArtist));
+                });
             }
         });
     }
+    // O Spotify não continua sozinho depois de uma faixa avulsa iniciada pela API,
+    // então a sequência de parecidas é montada aqui (rádio do artista no Deezer).
+    private void buildRadio(int seq, String seed, String songName, String mainArtist) {
+        try {
+            LinkedHashSet<String> uris = new LinkedHashSet<>();
+            uris.add(seed);
+            try {
+                JSONArray found = getJson("https://api.deezer.com/search/artist?limit=1&q=" + Uri.encode(mainArtist)).optJSONArray("data");
+                if (found != null && found.length() > 0) {
+                    JSONArray mix = getJson("https://api.deezer.com/artist/" + found.getJSONObject(0).getLong("id") + "/radio").optJSONArray("data");
+                    List<JSONObject> songs = new ArrayList<>();
+                    for (int k = 0; mix != null && k < mix.length(); k++) songs.add(mix.getJSONObject(k));
+                    Collections.shuffle(songs);
+                    for (JSONObject d : songs) {
+                        if (seq != radioSeq || uris.size() >= 16) break;
+                        String t = d.optString("title");
+                        JSONObject da = d.optJSONObject("artist");
+                        if (t.isEmpty() || da == null || t.equalsIgnoreCase(songName)) continue;
+                        Spotify.Res r = sp.api("GET", "/search?type=track&limit=1&q=" + Uri.encode(t + " " + da.optString("name")), null);
+                        if (r.code == 429) break;
+                        if (!r.ok()) continue;
+                        JSONArray hit = new JSONObject(r.body).getJSONObject("tracks").getJSONArray("items");
+                        if (hit.length() > 0) uris.add(hit.getJSONObject(0).getString("uri"));
+                    }
+                }
+            } catch (Exception deezerFailed) { }
+            if (uris.size() < 4 && !mainArtist.isEmpty() && seq == radioSeq) {
+                Spotify.Res r = sp.api("GET", "/search?type=track&limit=10&q=" + Uri.encode("artist:\"" + mainArtist + "\""), null);
+                if (r.ok()) {
+                    JSONArray hit = new JSONObject(r.body).getJSONObject("tracks").getJSONArray("items");
+                    for (int k = 0; k < hit.length(); k++)
+                        if (!hit.getJSONObject(k).optString("name").equalsIgnoreCase(songName)) uris.add(hit.getJSONObject(k).getString("uri"));
+                }
+            }
+            if (uris.size() < 2 || seq != radioSeq || btMode) return;
+            cmd.execute(() -> {
+                try {
+                    if (seq != radioSeq || btMode) return;
+                    Spotify.Res now = sp.api("GET", "/me/player", null);
+                    if (now.code != 200) return;
+                    JSONObject j = new JSONObject(now.body);
+                    JSONObject it = j.optJSONObject("item");
+                    if (it == null) return;
+                    String cur = it.optString("uri");
+                    JSONObject from = it.optJSONObject("linked_from");
+                    boolean same = cur.equals(seed) || (from != null && seed.equals(from.optString("uri")))
+                        || it.optString("name").equalsIgnoreCase(songName);
+                    if (!same || seq != radioSeq) return;
+                    boolean isPlaying = j.optBoolean("is_playing");
+                    long pos = j.optLong("progress_ms"), dur = it.optLong("duration_ms");
+                    boolean ended = !isPlaying && (pos < 1500 || dur - pos < 3000);
+                    if (!isPlaying && !ended) {
+                        // pausada pelo usuário no meio: enfileira sem dar play
+                        int n = 0;
+                        for (String u : uris) if (n++ > 0) sp.api("POST", "/me/player/queue?uri=" + Uri.encode(u), null);
+                        return;
+                    }
+                    JSONArray list = new JSONArray();
+                    int skip = ended ? 1 : 0, n = 0;
+                    for (String u : uris) if (n++ >= skip) list.put(u);
+                    JSONObject body = new JSONObject().put("uris", list);
+                    if (!ended) body.put("position_ms", pos);
+                    withDevice("PUT", "/me/player/play", body.toString());
+                    ui.post(this::refreshSoon);
+                } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+    }
+    private static JSONObject getJson(String url) throws Exception {
+        URLConnection c = new URL(url).openConnection();
+        c.setConnectTimeout(6000); c.setReadTimeout(6000);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (InputStream in = c.getInputStream()) {
+            byte[] buf = new byte[4096]; int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        return new JSONObject(out.toString("UTF-8"));
+    }
+
     private void voice() {
         Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
