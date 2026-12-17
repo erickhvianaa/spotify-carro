@@ -32,7 +32,8 @@ public class MainActivity extends Activity {
     private volatile boolean btMode;
     private android.media.session.MediaController bt;
     private String btKey;
-    private long btPos = -1, btStamp = -1, btTrackAt;
+    private long btPos = -1, btStamp = -1, btTrackAt, btNextTry;
+    private boolean btPlaceholder;
     private Spotify sp;
     private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
     private String repeatMode = "off";
@@ -462,6 +463,7 @@ public class MainActivity extends Activity {
                 try (InputStream in = uc.getInputStream()) { bm = BitmapFactory.decodeStream(in); }
                 if (bm == null) return;
                 coverUrl = img;
+                saveCover(name, who, bm);
                 Bitmap blurred = blur(bm);
                 ui.post(() -> { if (!btMode) showCover(bm, blurred); });
             }
@@ -484,9 +486,9 @@ public class MainActivity extends Activity {
         ((View) status.getParent()).setVisibility(View.GONE);
         paint();
         String img = l.getString("img", null);
-        if (img != null) images.execute(() -> loadCover(img, null));
+        if (img != null) images.execute(() -> loadCover(img));
     }
-    private void loadCover(String img, String onlyForBt) {
+    private void loadCover(String img) {
         try {
             URLConnection uc = new URL(img).openConnection();
             uc.setConnectTimeout(8000); uc.setReadTimeout(8000);
@@ -495,7 +497,7 @@ public class MainActivity extends Activity {
             if (bm == null) return;
             Bitmap blurred = blur(bm);
             ui.post(() -> {
-                if (onlyForBt == null ? (!btMode && coverUrl == null) : (btMode && onlyForBt.equals(btKey))) showCover(bm, blurred);
+                if (!btMode && coverUrl == null) showCover(bm, blurred);
             });
         } catch (Exception ignored) { }
     }
@@ -563,23 +565,105 @@ public class MainActivity extends Activity {
             title.setText(name); artist.setText(who);
             panelMessageOff();
             paint();
-            Bitmap art = m == null ? null : m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
-            if (art == null && m != null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
-            if (art != null) showCover(art, blur(art));
-            else {
-                cover.setImageDrawable(null); bg.setImageDrawable(null);
-                String term = name + " " + who, k = key;
-                images.execute(() -> itunesCover(term, k));
+            Bitmap art = btArt(m);
+            if (art != null) saveCover(name, who, art);
+            else art = cachedCover(name, who);
+            btPlaceholder = art == null;
+            if (art == null) art = placeholder(key);
+            showCover(art, blur(art));
+            btNextTry = 0;
+        } else {
+            if (was != playing) paint();
+            if (btPlaceholder) {
+                Bitmap late = btArt(m);
+                if (late != null) {
+                    btPlaceholder = false;
+                    saveCover(name, who, late);
+                    showCover(late, blur(late));
+                }
             }
-        } else if (was != playing) paint();
+        }
+        if (btPlaceholder && now > btNextTry) {
+            btNextTry = now + 30000;
+            String n = name, w = who, k = key;
+            images.execute(() -> itunesCover(n, w, k));
+        }
     }
     private void panelMessageOff() {
         player.setVisibility(View.VISIBLE);
         ((View) status.getParent()).setVisibility(View.GONE);
     }
-    private void itunesCover(String term, String key) {
+    private Bitmap btArt(android.media.MediaMetadata m) {
+        if (m == null) return null;
+        for (String k : new String[]{"android.media.metadata.ALBUM_ART", "android.media.metadata.ART", "android.media.metadata.DISPLAY_ICON"}) {
+            Bitmap b = m.getBitmap(k);
+            if (b != null) return b;
+        }
+        for (String k : new String[]{"android.media.metadata.ALBUM_ART_URI", "android.media.metadata.ART_URI", "android.media.metadata.DISPLAY_ICON_URI"}) {
+            String u = m.getString(k);
+            if (u == null || !(u.startsWith("content://"))) continue;
+            try (InputStream in = getContentResolver().openInputStream(Uri.parse(u))) {
+                Bitmap b = BitmapFactory.decodeStream(in);
+                if (b != null) return b;
+            } catch (Exception ignored) { }
+        }
+        return null;
+    }
+    private java.io.File coverFile(String name, String who) {
+        String first = who.split("[,&;/]")[0];
+        String key = (name.trim() + "|" + first.trim()).toLowerCase(Locale.ROOT);
         try {
-            URLConnection c = new URL("https://itunes.apple.com/search?country=BR&entity=song&limit=1&term=" + Uri.encode(term)).openConnection();
+            byte[] d = java.security.MessageDigest.getInstance("MD5").digest(key.getBytes("UTF-8"));
+            java.io.File dir = new java.io.File(getFilesDir(), "capas");
+            dir.mkdirs();
+            return new java.io.File(dir, new java.math.BigInteger(1, d).toString(16) + ".jpg");
+        } catch (Exception e) { return null; }
+    }
+    private void saveCover(String name, String who, Bitmap bm) {
+        java.io.File f = coverFile(name, who);
+        if (f == null || f.exists()) return;
+        java.io.File[] all = f.getParentFile().listFiles();
+        if (all != null && all.length > 800) return;
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            bm.compress(Bitmap.CompressFormat.JPEG, 85, out);
+        } catch (Exception e) { f.delete(); }
+    }
+    private Bitmap cachedCover(String name, String who) {
+        java.io.File f = coverFile(name, who);
+        return f != null && f.exists() ? BitmapFactory.decodeFile(f.getPath()) : null;
+    }
+    private Bitmap placeholder(String key) {
+        int[][] palettes = {
+            {0xFF7F2BD9, 0xFFE0457B, 0xFFFF9F45}, {0xFF0B3D91, 0xFF1FA2A6, 0xFF7FE3A1},
+            {0xFF3A1C71, 0xFFD76D77, 0xFFFFAF7B}, {0xFF141E61, 0xFF5B3CC4, 0xFF38BDF8},
+            {0xFF8E0E2E, 0xFFE2483D, 0xFFF7B733}, {0xFF064E3B, 0xFF10B981, 0xFFBEF264}};
+        int hash = key.hashCode();
+        int[] c = palettes[Math.floorMod(hash, palettes.length)];
+        int n = 600;
+        Bitmap b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+        Canvas cv = new Canvas(b);
+        Paint pt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pt.setShader(new LinearGradient(0, 0, n, n, c, null, Shader.TileMode.CLAMP));
+        cv.drawRect(0, 0, n, n, pt);
+        pt.setShader(null);
+        Random rnd = new Random(hash);
+        for (int k = 0; k < 4; k++) {
+            float x = rnd.nextInt(n), y = rnd.nextInt(n), r = 140 + rnd.nextInt(200);
+            pt.setShader(new RadialGradient(x, y, r, 0x40FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            cv.drawCircle(x, y, r, pt);
+        }
+        pt.setShader(null);
+        pt.setColor(0x1FFFFFFF);
+        cv.drawCircle(n / 2f, n / 2f, 165, pt);
+        android.graphics.drawable.Drawable note = getDrawable(R.drawable.ic_app).mutate();
+        note.setBounds(175, 175, 425, 425);
+        note.draw(cv);
+        return b;
+    }
+
+    private void itunesCover(String name, String who, String key) {
+        try {
+            URLConnection c = new URL("https://itunes.apple.com/search?country=BR&entity=song&limit=1&term=" + Uri.encode(name + " " + who)).openConnection();
             c.setConnectTimeout(8000); c.setReadTimeout(8000);
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             try (InputStream in = c.getInputStream()) {
@@ -589,7 +673,17 @@ public class MainActivity extends Activity {
             JSONArray a = new JSONObject(out.toString("UTF-8")).optJSONArray("results");
             if (a == null || a.length() == 0) return;
             String url = a.getJSONObject(0).optString("artworkUrl100").replace("100x100", "600x600");
-            if (url.startsWith("https://")) loadCover(url, key);
+            if (!url.startsWith("https://")) return;
+            URLConnection ic = new URL(url).openConnection();
+            ic.setConnectTimeout(8000); ic.setReadTimeout(8000);
+            Bitmap bm;
+            try (InputStream in = ic.getInputStream()) { bm = BitmapFactory.decodeStream(in); }
+            if (bm == null) return;
+            saveCover(name, who, bm);
+            Bitmap blurred = blur(bm);
+            ui.post(() -> {
+                if (btMode && btPlaceholder && key.equals(btKey)) { btPlaceholder = false; showCover(bm, blurred); }
+            });
         } catch (Exception ignored) { }
     }
     private void leaveBluetooth() {
