@@ -33,7 +33,12 @@ public class MainActivity extends Activity {
     private android.media.session.MediaController bt;
     private String btKey;
     private long btPos = -1, btStamp = -1, btTrackAt, btNextTry;
-    private boolean btPlaceholder;
+    private boolean btPlaceholder, inSetup;
+    private final Runnable live = () -> {
+        if (panel.getVisibility() != View.VISIBLE || searchBar.getVisibility() != View.VISIBLE) return;
+        String q = query.getText().toString().trim();
+        if (q.length() >= 2) runSearch(q);
+    };
     private Spotify sp;
     private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
     private String repeatMode = "off";
@@ -90,6 +95,7 @@ public class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
     @Override protected void onResume() {
         super.onResume(); visible = true;
+        maybeSetup();
         tickAt = SystemClock.elapsedRealtime();
         ui.removeCallbacks(poll); ui.post(poll);
         ui.removeCallbacks(tick); ui.post(tick);
@@ -104,7 +110,7 @@ public class MainActivity extends Activity {
         if (u == null || !"spotifycarro".equals(u.getScheme())) return;
         i.setData(null);
         io.execute(() -> {
-            try { sp.finishLogin(u); refresh(); }
+            try { sp.finishLogin(u); ui.post(this::maybeSetup); refresh(); }
             catch (Exception e) { toast(e.getMessage()); }
         });
     }
@@ -251,17 +257,32 @@ public class MainActivity extends Activity {
         LinearLayout msg = new LinearLayout(this);
         msg.setOrientation(LinearLayout.VERTICAL);
         msg.setGravity(Gravity.CENTER);
+        msg.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xFF050505, 0xFF110203, 0xFF4A060B}));
+        TextClock time = new TextClock(this);
+        time.setFormat12Hour("HH:mm"); time.setFormat24Hour("HH:mm");
+        time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, h * .24f);
+        time.setTextColor(Color.WHITE);
+        time.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+        time.setIncludeFontPadding(false);
+        msg.addView(time, new LinearLayout.LayoutParams(-2, -2));
+        View line = new View(this);
+        GradientDrawable lineBg = new GradientDrawable();
+        lineBg.setColor(0xFFE11D2A); lineBg.setCornerRadius(h);
+        line.setBackground(lineBg);
+        LinearLayout.LayoutParams lineP = new LinearLayout.LayoutParams(h / 8, Math.max(3, h / 140));
+        lineP.topMargin = h / 40; lineP.bottomMargin = h / 25;
+        msg.addView(line, lineP);
         status = text(h * .055f, Color.WHITE, 4);
         status.setGravity(Gravity.CENTER);
-        action = pill("", Color.WHITE, Color.BLACK);
+        action = pill("", 0xFFD7192A, Color.WHITE);
         msg.addView(status);
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-2, -2);
-        ap.topMargin = gap;
+        ap.topMargin = gap / 2;
         msg.addView(action, ap);
         TextView lib = pill("Minhas músicas", 0x26FFFFFF, Color.WHITE);
         lib.setOnClickListener(v -> showLibrary());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.topMargin = gap / 2;
+        lp.topMargin = gap / 3;
         msg.addView(lib, lp);
         msg.setTag(lib);
         root.addView(msg, new FrameLayout.LayoutParams(-1, -1));
@@ -291,6 +312,16 @@ public class MainActivity extends Activity {
         query.setInputType(InputType.TYPE_CLASS_TEXT);
         query.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         query.setOnEditorActionListener((t, id, e) -> { search(); return true; });
+        query.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            public void afterTextChanged(android.text.Editable e) {
+                ui.removeCallbacks(live);
+                if (panel.getVisibility() != View.VISIBLE || searchBar.getVisibility() != View.VISIBLE) return;
+                if (e.toString().trim().length() < 2) { panelToken++; list.removeAllViews(); }
+                else ui.postDelayed(live, 450);
+            }
+        });
         searchBar.addView(query, new LinearLayout.LayoutParams(0, hb, 1));
         searchBar.addView(button(R.drawable.ic_search, hb, (int) (h * .07f), v -> search()), new LinearLayout.LayoutParams(hb, hb));
         searchBar.addView(button(R.drawable.ic_mic, hb, (int) (h * .07f), v -> voice()), new LinearLayout.LayoutParams(hb, hb));
@@ -390,7 +421,7 @@ public class MainActivity extends Activity {
                     if (hasTrack) {
                         if (SystemClock.elapsedRealtime() > holdPlay) playing = false;
                         paint();
-                    } else message("Nada tocando.\nEscolha uma música ou abra o Spotify.", "Abrir Spotify", this::openSpotify);
+                    } else message("O que vamos ouvir hoje?", "Buscar música", this::showSearch);
                 });
                 return;
             }
@@ -410,7 +441,8 @@ public class MainActivity extends Activity {
             }
             JSONObject cx = j.optJSONObject("context");
             String ctx = cx == null ? null : cx.optString("uri", null);
-            if (ctx != null && !ctx.equals(lastContext)) {
+            if (ctx == null) lastContext = null;
+            else if (!ctx.equals(lastContext)) {
                 lastContext = ctx;
                 if (ctx.contains(":playlist:")) {
                     android.content.SharedPreferences u = getSharedPreferences("usage", MODE_PRIVATE);
@@ -634,9 +666,8 @@ public class MainActivity extends Activity {
     }
     private Bitmap placeholder(String key) {
         int[][] palettes = {
-            {0xFF7F2BD9, 0xFFE0457B, 0xFFFF9F45}, {0xFF0B3D91, 0xFF1FA2A6, 0xFF7FE3A1},
-            {0xFF3A1C71, 0xFFD76D77, 0xFFFFAF7B}, {0xFF141E61, 0xFF5B3CC4, 0xFF38BDF8},
-            {0xFF8E0E2E, 0xFFE2483D, 0xFFF7B733}, {0xFF064E3B, 0xFF10B981, 0xFFBEF264}};
+            {0xFF050505, 0xFF3D0509, 0xFFB3101C}, {0xFF0A0A0A, 0xFF5C070D, 0xFFD7192A},
+            {0xFF000000, 0xFF2A0306, 0xFF8E0C15}, {0xFF111111, 0xFF4A060B, 0xFFC4121F}};
         int hash = key.hashCode();
         int[] c = palettes[Math.floorMod(hash, palettes.length)];
         int n = 600;
@@ -649,12 +680,17 @@ public class MainActivity extends Activity {
         Random rnd = new Random(hash);
         for (int k = 0; k < 4; k++) {
             float x = rnd.nextInt(n), y = rnd.nextInt(n), r = 140 + rnd.nextInt(200);
-            pt.setShader(new RadialGradient(x, y, r, 0x40FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            pt.setShader(new RadialGradient(x, y, r, 0x45FF2A36, 0x00FF2A36, Shader.TileMode.CLAMP));
             cv.drawCircle(x, y, r, pt);
         }
         pt.setShader(null);
-        pt.setColor(0x1FFFFFFF);
+        pt.setColor(0x99000000);
         cv.drawCircle(n / 2f, n / 2f, 165, pt);
+        pt.setStyle(Paint.Style.STROKE);
+        pt.setStrokeWidth(7);
+        pt.setColor(0xFFE11D2A);
+        cv.drawCircle(n / 2f, n / 2f, 165, pt);
+        pt.setStyle(Paint.Style.FILL);
         android.graphics.drawable.Drawable note = getDrawable(R.drawable.ic_app).mutate();
         note.setBounds(175, 175, 425, 425);
         note.draw(cv);
@@ -693,7 +729,7 @@ public class MainActivity extends Activity {
         hasTrack = false;
         cover.setImageDrawable(null); bg.setImageDrawable(null);
         restoreLast();
-        if (!hasTrack) message("Escolha uma música.", null, null);
+        if (!hasTrack) message("O que vamos ouvir hoje?", "Buscar música", this::showSearch);
         paint();
         io.execute(this::refresh);
     }
@@ -932,6 +968,8 @@ public class MainActivity extends Activity {
     }
     private int open(String name, boolean search, Runnable onBack) {
         hideKeyboard();
+        inSetup = false;
+        ui.removeCallbacks(live);
         panel.setVisibility(View.VISIBLE);
         panelTitle.setText(name);
         searchBar.setVisibility(search ? View.VISIBLE : View.GONE);
@@ -1144,6 +1182,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void maybeSetup() {
+        if (!sp.loggedIn() || getSharedPreferences("spotify", MODE_PRIVATE).getBoolean("setupDone", false)) return;
+        if (inSetup && panel.getVisibility() == View.VISIBLE || panel.getVisibility() != View.VISIBLE) showSetup();
+    }
+    private void showSetup() {
+        open("Vamos configurar", false, this::finishSetup);
+        inSetup = true;
+        note("É só uma vez. Toque em cada item, ative o Spotify Auto e volte pra cá.");
+        boolean bl = listenerAllowed(), over = android.provider.Settings.canDrawOverlays(this);
+        item((bl ? "✓  " : "1.  ") + "Música do Bluetooth", bl ? "Ativado" : "Acesso a notificações", () -> {
+            try { startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); }
+            catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
+        });
+        item((over ? "✓  " : "2.  ") + "Voltar sozinho do Spotify", over ? "Ativado" : "Sobrepor a outros apps", () -> {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
+            catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
+        });
+        item("3.  Músicas parecidas", "Abre o Spotify: em Configurações, ative Reprodução automática", this::openSpotify);
+        item(bl && over ? "Tudo pronto, começar" : "Fazer depois", null, this::finishSetup);
+    }
+    private void finishSetup() {
+        getSharedPreferences("spotify", MODE_PRIVATE).edit().putBoolean("setupDone", true).apply();
+        close();
+    }
+
     private void showQueue() {
         if (btMode) { toast("A fila só aparece quando está tocando pelo Spotify"); return; }
         int t = open("A seguir", false, this::close);
@@ -1259,21 +1322,25 @@ public class MainActivity extends Activity {
         query.setText("");
     }
     private void search() {
+        ui.removeCallbacks(live);
         String q = query.getText().toString().trim();
         if (q.isEmpty()) return;
-        ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(), 0);
-        int t = open("Buscar", true, this::close);
+        hideKeyboard();
+        runSearch(q);
+    }
+    private void runSearch(String q) {
+        int t = ++panelToken;
         get(t, "/search?type=track&limit=10&q=" + Uri.encode(q), r -> {
+            list.removeAllViews();
             if (!r.ok()) { note("A busca falhou (" + r.code + ")."); return; }
             JSONArray a = new JSONObject(r.body).getJSONObject("tracks").getJSONArray("items");
             if (a.length() == 0) note("Nada encontrado.");
-            List<String> uris = new ArrayList<>();
             for (int k = 0; k < a.length(); k++) {
                 JSONObject s = a.optJSONObject(k);
                 if (s == null) continue;
-                int idx = uris.size();
-                uris.add(s.getString("uri"));
-                item(s.optString("name"), artists(s), art(s), () -> playUris(uris, idx));
+                String u = s.getString("uri");
+                // Só a faixa escolhida: a Reprodução automática do Spotify continua com músicas parecidas.
+                item(s.optString("name"), artists(s), art(s), () -> playUris(Collections.singletonList(u), 0));
             }
         });
     }
