@@ -35,8 +35,8 @@ public class MainActivity extends Activity {
     private long btPos = -1, btStamp = -1, btTrackAt, btNextTry;
     private boolean btPlaceholder, inSetup;
     private final Runnable live = () -> {
-        if (panel.getVisibility() != View.VISIBLE || searchBar.getVisibility() != View.VISIBLE) return;
-        String q = query.getText().toString().trim();
+        if (this.panel.getVisibility() != View.VISIBLE || this.searchBar.getVisibility() != View.VISIBLE) return;
+        String q = this.query.getText().toString().trim();
         if (q.length() >= 2) runSearch(q);
     };
     private Spotify sp;
