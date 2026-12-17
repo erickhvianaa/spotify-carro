@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <queries><package android:name="com.spotify.music" /><intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent></queries>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <application android:label="Spotify Auto" android:icon="@drawable/ic_app"
         android:allowBackup="false"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
@@ -18,5 +19,11 @@
                 <data android:scheme="spotifycarro" android:host="callback" />
             </intent-filter>
         </activity>
+        <service android:name=".MediaListener" android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

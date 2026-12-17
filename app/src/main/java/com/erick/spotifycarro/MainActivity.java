@@ -28,6 +28,10 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile String localDevice, lastContext;
     private int playSeq;
+    private volatile boolean lastSeenActive;
+    private volatile boolean btMode;
+    private android.media.session.MediaController bt;
+    private String btKey;
     private Spotify sp;
     private ImageView bg, bgNext, cover, play, shuffle, heart, repeat;
     private String repeatMode = "off";
@@ -62,6 +66,7 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         public void run() {
             if (!visible) return;
+            checkBluetooth();
             long now = SystemClock.elapsedRealtime();
             if (playing && !seeking) progress = Math.min(duration, progress + now - tickAt);
             tickAt = now;
@@ -77,6 +82,7 @@ public class MainActivity extends Activity {
         localDevice = getSharedPreferences("spotify", MODE_PRIVATE).getString("local", null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         build();
+        restoreLast();
         callback(getIntent());
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
@@ -155,15 +161,17 @@ public class MainActivity extends Activity {
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         source = text(h * .032f, 0xFF1ED760, 1);
-        top.addView(source, new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         heart = button(R.drawable.ic_heart_off, small, sg, v -> toggleLike());
         top.addView(heart, new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_search, small, sg, v -> showSearch()), new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_library, small, sg, v -> showLibrary()), new LinearLayout.LayoutParams(small, small));
+        top.addView(button(R.drawable.ic_queue, small, sg, v -> showQueue()), new LinearLayout.LayoutParams(small, small));
         top.addView(button(R.drawable.ic_add, small, sg, v -> showAdd()), new LinearLayout.LayoutParams(small, small));
         col.addView(top, new LinearLayout.LayoutParams(-1, -2));
         col.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
 
+        col.addView(source, new LinearLayout.LayoutParams(-1, -2));
         title = text(h * .058f, Color.WHITE, 2);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         artist = text(h * .042f, 0xA6FFFFFF, 1);
@@ -196,7 +204,8 @@ public class MainActivity extends Activity {
                 tickAt = SystemClock.elapsedRealtime();
                 holdSeek = tickAt + 4500;
                 drawTime();
-                command("PUT", "/me/player/seek?position_ms=" + progress, null, 0);
+                if (btMode && bt != null) bt.getTransportControls().seekTo(progress);
+                else command("PUT", "/me/player/seek?position_ms=" + progress, null, 0);
             }
             if (a == MotionEvent.ACTION_CANCEL) seeking = false;
             if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) bar.animate().scaleY(1f).setDuration(120);
@@ -348,7 +357,8 @@ public class MainActivity extends Activity {
         bar.setProgress((int) (1000 * progress / Math.max(1, duration)));
         elapsed.setText(clock(progress));
         remaining.setText("-" + clock(Math.max(0, duration - progress)));
-        source.setText(playing ? "● Reproduzindo pelo Spotify" : "Pausado · Spotify");
+        String via = btMode ? "Bluetooth" : "Spotify";
+        source.setText(playing ? "● Reproduzindo " + (btMode ? "via " : "pelo ") + via : "Pausado · " + via);
         source.setTextColor(playing ? 0xFF1ED760 : 0x80FFFFFF);
     }
 
@@ -367,10 +377,14 @@ public class MainActivity extends Activity {
     private void refresh() {
         if (!sp.loggedIn()) { ui.post(this::loginScreen); return; }
         if (System.currentTimeMillis() < pausedUntil) return;
+        if (btMode) return;
         try {
             Spotify.Res r = sp.api("GET", "/me/player", null);
+            if (btMode) return;
             if (r.code == 204) {
+                lastSeenActive = false;
                 ui.post(() -> {
+                    if (btMode) return;
                     if (hasTrack) {
                         if (SystemClock.elapsedRealtime() > holdPlay) playing = false;
                         paint();
@@ -382,6 +396,7 @@ public class MainActivity extends Activity {
             if (r.code == 403) { ui.post(() -> message("O Spotify recusou o acesso (403):\n" + r.body, null, null)); return; }
             if (!r.ok()) return;
             JSONObject j = new JSONObject(r.body);
+            lastSeenActive = true;
             JSONObject d = j.optJSONObject("device");
             if (d != null && !d.isNull("id")) remember(d.optString("id"));
             if (d != null && !d.isNull("id") && j.optBoolean("is_playing") && audio().isMusicActive()) {
@@ -418,7 +433,11 @@ public class MainActivity extends Activity {
             String rep = j.optString("repeat_state", "off");
             String name = t.optString("name"), who = artists(t);
             ui.post(() -> {
+                if (btMode) return;
                 uri = newUri; hasTrack = true;
+                getSharedPreferences("last", MODE_PRIVATE).edit().putString("uri", newUri)
+                    .putString("name", name).putString("artist", who).putString("img", img)
+                    .putString("ctx", ctx).putLong("progress", pr).putLong("duration", du).apply();
                 if (lk != null) liked = lk;
                 long now = SystemClock.elapsedRealtime();
                 if (now > holdPlay || isPlaying == playing) {
@@ -443,7 +462,7 @@ public class MainActivity extends Activity {
                 if (bm == null) return;
                 coverUrl = img;
                 Bitmap blurred = blur(bm);
-                ui.post(() -> showCover(bm, blurred));
+                ui.post(() -> { if (!btMode) showCover(bm, blurred); });
             }
         } catch (Exception e) {
             ui.post(() -> {
@@ -451,6 +470,122 @@ public class MainActivity extends Activity {
                 else if (!hasTrack) message("Sem conexão. Confira a internet do carro.", null, null);
             });
         }
+    }
+
+    private void restoreLast() {
+        android.content.SharedPreferences l = getSharedPreferences("last", MODE_PRIVATE);
+        String u = l.getString("uri", null);
+        if (u == null || !sp.loggedIn()) return;
+        hasTrack = true; playing = false;
+        progress = l.getLong("progress", 0); duration = l.getLong("duration", 0);
+        title.setText(l.getString("name", "")); artist.setText(l.getString("artist", ""));
+        player.setVisibility(View.VISIBLE);
+        ((View) status.getParent()).setVisibility(View.GONE);
+        paint();
+        String img = l.getString("img", null);
+        if (img != null) images.execute(() -> loadCover(img, null));
+    }
+    private void loadCover(String img, String onlyForBt) {
+        try {
+            URLConnection uc = new URL(img).openConnection();
+            uc.setConnectTimeout(8000); uc.setReadTimeout(8000);
+            Bitmap bm;
+            try (InputStream in = uc.getInputStream()) { bm = BitmapFactory.decodeStream(in); }
+            if (bm == null) return;
+            Bitmap blurred = blur(bm);
+            ui.post(() -> {
+                if (onlyForBt == null ? (!btMode && coverUrl == null) : (btMode && onlyForBt.equals(btKey))) showCover(bm, blurred);
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private boolean listenerAllowed() {
+        String on = android.provider.Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        return on != null && on.contains(getPackageName());
+    }
+    private List<android.media.session.MediaController> sessions() {
+        if (!listenerAllowed()) return Collections.emptyList();
+        try {
+            return ((android.media.session.MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE))
+                .getActiveSessions(new android.content.ComponentName(this, MediaListener.class));
+        } catch (SecurityException e) { return Collections.emptyList(); }
+    }
+    private static boolean isPlayingState(android.media.session.MediaController c) {
+        android.media.session.PlaybackState st = c.getPlaybackState();
+        return st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING;
+    }
+    private void checkBluetooth() {
+        android.media.session.MediaController found = null;
+        boolean spotifyPlaying = false;
+        for (android.media.session.MediaController c : sessions()) {
+            String pkg = c.getPackageName().toLowerCase(Locale.ROOT);
+            if (pkg.equals("com.spotify.music")) spotifyPlaying = isPlayingState(c);
+            else if ((pkg.contains("bluetooth") || pkg.matches(".*(^|[._])(bt|a2dp|avrcp).*")) && (found == null || isPlayingState(c))) found = c;
+        }
+        boolean btPlaying = found != null && isPlayingState(found);
+        if (btMode && (found == null || (spotifyPlaying && !btPlaying))) { leaveBluetooth(); return; }
+        if (!btMode && !btPlaying) return;
+        android.media.MediaMetadata m = found.getMetadata();
+        String name = m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+        String who = m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+        if (name == null || name.isEmpty()) { if (!btMode) return; name = "Áudio via Bluetooth"; }
+        if (who == null) who = "";
+        boolean entering = !btMode;
+        btMode = true; bt = found; hasTrack = true;
+        boolean was = playing;
+        if (SystemClock.elapsedRealtime() > holdPlay) playing = btPlaying;
+        duration = m == null ? 0 : Math.max(0, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
+        android.media.session.PlaybackState st = found.getPlaybackState();
+        if (st != null && !seeking && st.getPosition() >= 0) {
+            long pos = st.getPosition();
+            if (btPlaying && st.getLastPositionUpdateTime() > 0) pos += SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime();
+            progress = duration > 0 ? Math.min(pos, duration) : pos;
+        }
+        String key = name + "|" + who;
+        if (entering || !key.equals(btKey)) {
+            btKey = key;
+            title.setText(name); artist.setText(who);
+            panelMessageOff();
+            paint();
+            Bitmap art = m == null ? null : m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (art == null && m != null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
+            if (art != null) showCover(art, blur(art));
+            else {
+                cover.setImageDrawable(null); bg.setImageDrawable(null);
+                String term = name + " " + who, k = key;
+                images.execute(() -> itunesCover(term, k));
+            }
+        } else if (was != playing) paint();
+    }
+    private void panelMessageOff() {
+        player.setVisibility(View.VISIBLE);
+        ((View) status.getParent()).setVisibility(View.GONE);
+    }
+    private void itunesCover(String term, String key) {
+        try {
+            URLConnection c = new URL("https://itunes.apple.com/search?country=BR&entity=song&limit=1&term=" + Uri.encode(term)).openConnection();
+            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[4096]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            JSONArray a = new JSONObject(out.toString("UTF-8")).optJSONArray("results");
+            if (a == null || a.length() == 0) return;
+            String url = a.getJSONObject(0).optString("artworkUrl100").replace("100x100", "600x600");
+            if (url.startsWith("https://")) loadCover(url, key);
+        } catch (Exception ignored) { }
+    }
+    private void leaveBluetooth() {
+        if (!btMode) return;
+        btMode = false; bt = null; btKey = null;
+        coverUrl = null; uri = null; playing = false; holdPlay = 0; progress = 0; duration = 0;
+        hasTrack = false;
+        cover.setImageDrawable(null); bg.setImageDrawable(null);
+        restoreLast();
+        if (!hasTrack) message("Escolha uma música.", null, null);
+        paint();
+        io.execute(this::refresh);
     }
 
     private void showCover(Bitmap bm, Bitmap blurred) {
@@ -517,30 +652,56 @@ public class MainActivity extends Activity {
         shuffle.setColorFilter(shuffling ? 0xFF1ED760 : 0x99FFFFFF);
         repeat.setImageResource(repeatMode.equals("track") ? R.drawable.ic_repeat_one : R.drawable.ic_repeat);
         repeat.setColorFilter(repeatMode.equals("off") ? 0x99FFFFFF : 0xFF1ED760);
+        int extra = btMode ? View.INVISIBLE : View.VISIBLE;
+        heart.setVisibility(extra); shuffle.setVisibility(extra); repeat.setVisibility(extra);
         drawTime();
     }
 
     private void togglePlay() {
-        playing = !playing; holdPlay = SystemClock.elapsedRealtime() + 8000; paint();
+        playing = !playing; holdPlay = SystemClock.elapsedRealtime() + (btMode ? 1500 : 8000); paint();
         int seq = ++playSeq;
         boolean want = playing;
+        if (btMode && bt != null) {
+            if (want) bt.getTransportControls().play(); else bt.getTransportControls().pause();
+            return;
+        }
         String path = want ? "/me/player/play" : "/me/player/pause";
         int key = want ? KeyEvent.KEYCODE_MEDIA_PLAY : KeyEvent.KEYCODE_MEDIA_PAUSE;
-        if (device != null && device.equals(localDevice)) {
+        if (!want && device != null && device.equals(localDevice)) {
+            mediaKey(key);
+            refreshSoon();
+            ui.postDelayed(() -> cmd.execute(() -> {
+                try {
+                    Spotify.Res r = sp.api("GET", "/me/player", null);
+                    if (seq == playSeq && r.code == 200 && new JSONObject(r.body).optBoolean("is_playing"))
+                        withDevice("PUT", path, null);
+                } catch (Exception ignored) { }
+            }), 2500);
+        } else if (want && device != null && device.equals(localDevice) && spotifySessionAlive()) {
             mediaKey(key);
             refreshSoon();
             ui.postDelayed(() -> cmd.execute(() -> {
                 try {
                     Spotify.Res r = sp.api("GET", "/me/player", null);
                     if (seq != playSeq) return;
-                    if (r.code == 204 || (r.ok() && new JSONObject(r.body).optBoolean("is_playing") != want))
-                        withDevice("PUT", path, null);
+                    if (r.code == 204 || (r.code == 200 && !new JSONObject(r.body).optBoolean("is_playing"))) playAnywhere(null);
                 } catch (Exception ignored) { }
             }), 2500);
-        } else command("PUT", path, null, key);
+        } else command("PUT", path, null, want ? 0 : key);
+    }
+    private boolean spotifySessionAlive() {
+        if (!listenerAllowed()) return audio().isMusicActive() || progress > 0 && lastSeenActive;
+        for (android.media.session.MediaController c : sessions())
+            if (c.getPackageName().equals("com.spotify.music")) return true;
+        return false;
     }
     private void skip(String path, int key) {
         progress = 0; tickAt = SystemClock.elapsedRealtime(); drawTime();
+        if (btMode && bt != null) {
+            if (key == KeyEvent.KEYCODE_MEDIA_NEXT) bt.getTransportControls().skipToNext();
+            else bt.getTransportControls().skipToPrevious();
+            return;
+        }
         if (playing && device != null && device.equals(localDevice)) {
             mediaKey(key);
             refreshSoon();
@@ -582,17 +743,76 @@ public class MainActivity extends Activity {
     private void command(String method, String path, String json, int key) {
         cmd.execute(() -> {
             try {
-                Spotify.Res r = withDevice(method, path, json);
-                if (r.code == 404 && key != 0) {
-                    mediaKey(key);
-                } else if (r.code == 404) {
-                    toast("O Spotify está dormindo. Abra ele uma vez e volte aqui.");
-                } else if (!r.ok() && r.code != 403) {
-                    toast("O Spotify não respondeu (" + r.code + ")");
+                if (path.equals("/me/player/play")) { playAnywhere(json); }
+                else {
+                    Spotify.Res r = withDevice(method, path, json);
+                    if (r.code == 404 && key != 0) mediaKey(key);
+                    else if (r.code == 404) toast("Dê play primeiro pra acordar o Spotify.");
+                    else if (!r.ok() && r.code != 403) toast("O Spotify não respondeu (" + r.code + ")");
                 }
             } catch (Exception e) { toast("Sem conexão"); }
             ui.post(this::refreshSoon);
         });
+    }
+
+    private void playAnywhere(String json) throws Exception {
+        if (json != null || lastSeenActive) {
+            Spotify.Res r = withDevice("PUT", "/me/player/play", json);
+            if (r.ok() || r.code == 403) return;
+            if (r.code != 404) { toast("O Spotify não respondeu (" + r.code + ")"); return; }
+        }
+        String id = findDevice(1);
+        if (id == null) {
+            Intent wake = new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage("com.spotify.music");
+            wake.putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY));
+            sendBroadcast(wake);
+            wake.putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY));
+            sendBroadcast(wake);
+            id = findDevice(5);
+        }
+        if (id == null) {
+            toast("Acordando o Spotify…");
+            ui.post(() -> {
+                openSpotify();
+                ui.postDelayed(() -> startActivity(new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)), 4000);
+            });
+            id = findDevice(12);
+        }
+        if (id == null) { toast("Não consegui acordar o Spotify. Confira a internet."); return; }
+        remember(id);
+        String path = "/me/player/play?device_id=" + Uri.encode(id);
+        if (json != null) { sp.api("PUT", path, json); return; }
+        android.content.SharedPreferences l = getSharedPreferences("last", MODE_PRIVATE);
+        String u = l.getString("uri", null), c = l.getString("ctx", null);
+        if (u == null) { sp.api("PUT", path, null); return; }
+        long pos = l.getLong("progress", 0);
+        if (c != null && (c.contains(":playlist:") || c.contains(":album:"))) {
+            Spotify.Res r = sp.api("PUT", path, new JSONObject().put("context_uri", c)
+                .put("offset", new JSONObject().put("uri", u)).put("position_ms", pos).toString());
+            if (r.ok()) return;
+        }
+        Spotify.Res r = sp.api("PUT", path, new JSONObject().put("uris", new JSONArray().put(u)).put("position_ms", pos).toString());
+        if (!r.ok()) toast("O Spotify não retomou a música (" + r.code + ")");
+    }
+    private String findDevice(int tries) throws Exception {
+        for (int t = 0; t < tries; t++) {
+            if (t > 0) Thread.sleep(1000);
+            Spotify.Res ds = sp.api("GET", "/me/player/devices", null);
+            if (!ds.ok()) continue;
+            JSONArray a = new JSONObject(ds.body).optJSONArray("devices");
+            String only = null; int usable = 0;
+            for (int k = 0; a != null && k < a.length(); k++) {
+                JSONObject d = a.getJSONObject(k);
+                if (d.isNull("id") || d.optBoolean("is_restricted")) continue;
+                String id = d.optString("id");
+                if (id.equals(localDevice)) return id;
+                if (d.optString("name").equalsIgnoreCase(Build.MODEL)) return id;
+                usable++; only = id;
+            }
+            if (localDevice == null && usable == 1) return only;
+        }
+        return null;
     }
 
     private void hideKeyboard() {
@@ -715,6 +935,8 @@ public class MainActivity extends Activity {
 
     private void start(JSONObject body) {
         close();
+        if (btMode) { if (bt != null) bt.getTransportControls().pause(); leaveBluetooth(); }
+        panelMessageOff();
         playing = true; holdPlay = SystemClock.elapsedRealtime() + 8000;
         command("PUT", "/me/player/play", body.toString(), 0);
     }
@@ -786,6 +1008,59 @@ public class MainActivity extends Activity {
                 JSONObject p = all.get(k);
                 String id = p.optString("id"), name = p.optString("name"), uri = p.optString("uri");
                 item(name, null, art(p), () -> showPlaylist(id, name, uri));
+            }
+            item("Ajustes e Bluetooth", null, this::showSettings);
+        });
+    }
+    private void showSettings() {
+        open("Ajustes e Bluetooth", false, this::showLibrary);
+        item(listenerAllowed() ? "Música do Bluetooth: ativada" : "Ativar música do Bluetooth", "Permita o Spotify Auto em Acesso a notificações", () -> {
+            try { startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); }
+            catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
+        });
+        boolean over = android.provider.Settings.canDrawOverlays(this);
+        item(over ? "Voltar sozinho do Spotify: ativado" : "Ativar volta automática do Spotify", "Permita Sobrepor a outros apps", () -> {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
+            catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
+        });
+        item("Atualizar esta tela", null, this::showSettings);
+        note("Diagnóstico (tire uma foto com o Bluetooth tocando):");
+        List<android.media.session.MediaController> all = sessions();
+        if (all.isEmpty()) note(listenerAllowed() ? "Nenhum player visível pro app." : "Sem permissão ainda.");
+        for (android.media.session.MediaController c : all) {
+            android.media.MediaMetadata m = c.getMetadata();
+            note(c.getPackageName() + (isPlayingState(c) ? "  [tocando]  " : "  [parado]  ")
+                + (m == null ? "sem informações" : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)));
+        }
+    }
+
+    private void showQueue() {
+        if (btMode) { toast("A fila só aparece quando está tocando pelo Spotify"); return; }
+        int t = open("A seguir", false, this::close);
+        get(t, "/me/player/queue", r -> {
+            if (r.code == 401 || r.code == 403) {
+                note("O Spotify precisa de uma permissão nova pra mostrar a fila.");
+                item("Entrar de novo", null, () -> {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, sp.loginUri())); }
+                    catch (Exception e) { toast("Não achei um navegador"); }
+                });
+                return;
+            }
+            if (!r.ok()) { note("Não consegui carregar a fila (" + r.code + ")."); return; }
+            JSONArray a = new JSONObject(r.body).optJSONArray("queue");
+            if (a == null || a.length() == 0) { note("A fila está vazia. Toque uma música primeiro."); return; }
+            List<String> uris = new ArrayList<>();
+            String ctx = lastContext;
+            for (int k = 0; k < a.length(); k++) {
+                JSONObject s = a.optJSONObject(k);
+                if (s == null || !s.has("uri")) continue;
+                int idx = uris.size();
+                String u = s.getString("uri");
+                uris.add(u);
+                item(s.optString("name"), artists(s), art(s), () -> {
+                    if (ctx != null && (ctx.contains(":playlist:") || ctx.contains(":album:"))) playContext(ctx, u);
+                    else playUris(uris, idx);
+                });
             }
         });
     }

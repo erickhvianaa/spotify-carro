@@ -13,7 +13,7 @@ import java.security.SecureRandom;
 final class Spotify {
     static final String CLIENT = "68e0a3b6f08547088086fc558e3acea5";
     static final String REDIRECT = "spotifycarro://callback";
-    static final String SCOPES = "user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+    static final String SCOPES = "user-read-playback-state user-read-currently-playing user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
     private final SharedPreferences p;
     Spotify(SharedPreferences p) { this.p = p; }
 
