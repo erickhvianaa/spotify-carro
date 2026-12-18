@@ -255,6 +255,15 @@ public class MainActivity extends Activity {
         row.addView(col, new LinearLayout.LayoutParams(0, size, 1));
         player = row;
         root.addView(row, new FrameLayout.LayoutParams(-1, -1));
+        TextClock corner = new TextClock(this);
+        corner.setFormat12Hour("HH:mm"); corner.setFormat24Hour("HH:mm");
+        corner.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, h * .042f);
+        corner.setTextColor(0xCCFFFFFF);
+        corner.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        corner.setIncludeFontPadding(false);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        cp.setMargins((int) (h * .075f), (int) (h * .028f), 0, 0);
+        root.addView(corner, cp);
 
         LinearLayout msg = new LinearLayout(this);
         msg.setOrientation(LinearLayout.VERTICAL);
