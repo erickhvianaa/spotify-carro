@@ -35,6 +35,10 @@ public class MainActivity extends Activity {
     private long btPos = -1, btStamp = -1, btTrackAt, btNextTry;
     private boolean btPlaceholder, inSetup;
     private volatile int radioSeq;
+    private String mode = "auto";
+    private long transferAt, lastMark;
+    private volatile long pendingBt;
+    private volatile String curName, curArtist;
     private final ExecutorService radio = Executors.newSingleThreadExecutor();
     private final Runnable live = () -> {
         if (this.panel.getVisibility() != View.VISIBLE || this.searchBar.getVisibility() != View.VISIBLE) return;
@@ -90,13 +94,15 @@ public class MainActivity extends Activity {
         device = getSharedPreferences("spotify", MODE_PRIVATE).getString("device", null);
         localDevice = getSharedPreferences("spotify", MODE_PRIVATE).getString("local", null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        mode = cfg().getString("mode", "auto");
         build();
-        restoreLast();
+        if (mode.equals("bt")) waitingBt(); else restoreLast();
         callback(getIntent());
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
     @Override protected void onResume() {
         super.onResume(); visible = true;
+        maybeAutoResume();
         maybeSetup();
         tickAt = SystemClock.elapsedRealtime();
         ui.removeCallbacks(poll); ui.post(poll);
@@ -298,6 +304,16 @@ public class MainActivity extends Activity {
         msg.setTag(lib);
         root.addView(msg, new FrameLayout.LayoutParams(-1, -1));
 
+        LinearLayout tools = new LinearLayout(this);
+        int tb = (int) (h * .1f), tg = (int) (h * .055f);
+        tools.addView(button(R.drawable.ic_radio, tb, tg, v -> startRadio()), new LinearLayout.LayoutParams(tb, tb));
+        tools.addView(button(R.drawable.ic_wifi, tb, tg, v -> openWifi()), new LinearLayout.LayoutParams(tb, tb));
+        tools.addView(button(R.drawable.ic_settings, tb, tg, v -> showSettings()), new LinearLayout.LayoutParams(tb, tb));
+        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        tp.setMargins(0, (int) (h * .012f), (int) (h * .05f), 0);
+        root.addView(tools, tp);
+        source.setOnClickListener(v -> showSettings());
+
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(0xF2101012);
@@ -421,7 +437,7 @@ public class MainActivity extends Activity {
     private void refresh() {
         if (!sp.loggedIn()) { ui.post(this::loginScreen); return; }
         if (System.currentTimeMillis() < pausedUntil) return;
-        if (btMode) return;
+        if (btMode || mode.equals("bt")) return;
         try {
             Spotify.Res r = sp.api("GET", "/me/player", null);
             if (btMode) return;
@@ -442,13 +458,22 @@ public class MainActivity extends Activity {
             JSONObject j = new JSONObject(r.body);
             lastSeenActive = true;
             JSONObject d = j.optJSONObject("device");
-            if (d != null && !d.isNull("id")) remember(d.optString("id"));
-            if (d != null && !d.isNull("id") && j.optBoolean("is_playing") && audio().isMusicActive()) {
-                String id = d.optString("id");
-                if (!id.equals(localDevice)) {
-                    localDevice = id;
-                    getSharedPreferences("spotify", MODE_PRIVATE).edit().putString("local", id).apply();
+            if (d != null && !d.isNull("id")) {
+                String activeId = d.optString("id");
+                boolean ours = d.optString("name").equalsIgnoreCase(Build.MODEL);
+                if (j.optBoolean("is_playing") && (ours || (localDevice == null && !btMode && audio().isMusicActive())))
+                    setLocal(activeId);
+                if (mode.equals("spotify") && !activeId.equals(localDevice) && System.currentTimeMillis() > transferAt) {
+                    transferAt = System.currentTimeMillis() + 15000;
+                    if (localDevice == null) { String f = findDevice(1); if (f != null) setLocal(f); }
+                    if (localDevice != null && !activeId.equals(localDevice)) {
+                        sp.api("PUT", "/me/player", new JSONObject().put("device_ids", new JSONArray().put(localDevice))
+                            .put("play", j.optBoolean("is_playing")).toString());
+                        ui.post(this::refreshSoon);
+                        return;
+                    }
                 }
+                remember(activeId);
             }
             JSONObject cx = j.optJSONObject("context");
             String ctx = cx == null ? null : cx.optString("uri", null);
@@ -474,12 +499,15 @@ public class MainActivity extends Activity {
             }
             final Boolean lk = like;
             boolean isPlaying = j.optBoolean("is_playing"), sh = j.optBoolean("shuffle_state");
+            if (SystemClock.elapsedRealtime() > holdPlay) mark(isPlaying);
             long pr = j.optLong("progress_ms"), du = t.optLong("duration_ms");
             String rep = j.optString("repeat_state", "off");
             String name = t.optString("name"), who = artists(t);
+            JSONArray fa = t.optJSONArray("artists");
+            String first = fa != null && fa.length() > 0 ? fa.getJSONObject(0).optString("name") : "";
             ui.post(() -> {
                 if (btMode) return;
-                uri = newUri; hasTrack = true;
+                uri = newUri; curName = name; curArtist = first; hasTrack = true;
                 getSharedPreferences("last", MODE_PRIVATE).edit().putString("uri", newUri)
                     .putString("name", name).putString("artist", who).putString("img", img)
                     .putString("ctx", ctx).putLong("progress", pr).putLong("duration", du).apply();
@@ -561,6 +589,7 @@ public class MainActivity extends Activity {
         return st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING;
     }
     private void checkBluetooth() {
+        if (mode.equals("spotify")) { if (btMode) leaveBluetooth(); return; }
         android.media.session.MediaController found = null;
         boolean spotifyPlaying = false;
         for (android.media.session.MediaController c : sessions()) {
@@ -568,9 +597,13 @@ public class MainActivity extends Activity {
             if (pkg.equals("com.spotify.music")) spotifyPlaying = isPlayingState(c);
             else if ((pkg.contains("bluetooth") || pkg.matches(".*(^|[._])(bt|a2dp|avrcp).*")) && (found == null || isPlayingState(c))) found = c;
         }
+        if (found != null && pendingBt > SystemClock.elapsedRealtime() && !isPlayingState(found)) {
+            found.getTransportControls().play(); pendingBt = 0;
+        }
         boolean btPlaying = found != null && isPlayingState(found);
-        if (btMode && (found == null || (spotifyPlaying && !btPlaying))) { leaveBluetooth(); return; }
-        if (!btMode && !btPlaying) return;
+        boolean forced = mode.equals("bt");
+        if (btMode && (found == null || (spotifyPlaying && !btPlaying && !forced))) { leaveBluetooth(); return; }
+        if (!btMode && (found == null || (!btPlaying && !forced))) return;
         android.media.MediaMetadata m = found.getMetadata();
         String name = m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
         String who = m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
@@ -578,6 +611,7 @@ public class MainActivity extends Activity {
         if (who == null) who = "";
         boolean entering = !btMode;
         btMode = true; bt = found; hasTrack = true;
+        if (SystemClock.elapsedRealtime() > holdPlay) mark(btPlaying);
         boolean was = playing;
         if (SystemClock.elapsedRealtime() > holdPlay) playing = btPlaying;
         duration = m == null ? 0 : Math.max(0, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
@@ -739,8 +773,11 @@ public class MainActivity extends Activity {
         coverUrl = null; uri = null; playing = false; holdPlay = 0; progress = 0; duration = 0;
         hasTrack = false;
         cover.setImageDrawable(null); bg.setImageDrawable(null);
-        restoreLast();
-        if (!hasTrack) message("O que vamos ouvir hoje?", "Buscar música", this::showSearch);
+        if (mode.equals("bt")) waitingBt();
+        else {
+            restoreLast();
+            if (!hasTrack) message("O que vamos ouvir hoje?", "Buscar música", this::showSearch);
+        }
         paint();
         io.execute(this::refresh);
     }
@@ -818,6 +855,7 @@ public class MainActivity extends Activity {
         playing = !playing; holdPlay = SystemClock.elapsedRealtime() + (btMode ? 1500 : 8000); paint();
         int seq = ++playSeq;
         boolean want = playing;
+        mark(want);
         if (btMode && bt != null) {
             if (want) bt.getTransportControls().play(); else bt.getTransportControls().pause();
             return;
@@ -881,6 +919,8 @@ public class MainActivity extends Activity {
     }
 
     private Spotify.Res withDevice(String method, String path, String json) throws Exception {
+        if (mode.equals("spotify") && localDevice != null && !path.contains("device_id="))
+            path = path + (path.contains("?") ? "&" : "?") + "device_id=" + Uri.encode(localDevice);
         Spotify.Res r = sp.api(method, path, json);
         if (r.code != 404) return r;
         Spotify.Res ds = sp.api("GET", "/me/player/devices", null);
@@ -1169,22 +1209,42 @@ public class MainActivity extends Activity {
                 String id = p.optString("id"), name = p.optString("name"), uri = p.optString("uri");
                 item(name, null, art(p), () -> showPlaylist(id, name, uri));
             }
-            item("Ajustes e Bluetooth", null, this::showSettings);
         });
     }
     private void showSettings() {
-        open("Ajustes e Bluetooth", false, this::showLibrary);
-        item(listenerAllowed() ? "Música do Bluetooth: ativada" : "Ativar música do Bluetooth", "Permita o Spotify Auto em Acesso a notificações", () -> {
+        open("Ajustes", false, this::close);
+        note("De onde vem a música");
+        String[][] opts = {
+            {"auto", "Automático", "Usa o que estiver tocando"},
+            {"spotify", "Spotify da multimídia", "Ignora o celular e toca sempre aqui"},
+            {"bt", "Só Bluetooth", "Mostra apenas a música que vem do celular"}};
+        for (String[] o : opts) item((mode.equals(o[0]) ? "●  " : "○  ") + o[1], o[2], () -> setMode(o[0]));
+        note("Ao ligar o carro");
+        boolean on = cfg().getBoolean("autoResume", true);
+        item((on ? "✓  " : "○  ") + "Continuar a música de onde parou", on ? "Ativado" : "Desativado", () -> {
+            cfg().edit().putBoolean("autoResume", !on).apply();
+            showSettings();
+        });
+        note("Internet");
+        item("Conectar ao Wi-Fi", "Escolha o hotspot do celular", this::openWifi);
+        note("Permissões");
+        boolean bl = listenerAllowed(), over = android.provider.Settings.canDrawOverlays(this);
+        item((bl ? "✓  " : "○  ") + "Música do Bluetooth", bl ? "Ativado" : "Toque pra permitir em Acesso a notificações", () -> {
             try { startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); }
             catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
         });
-        boolean over = android.provider.Settings.canDrawOverlays(this);
-        item(over ? "Voltar sozinho do Spotify: ativado" : "Ativar volta automática do Spotify", "Permita Sobrepor a outros apps", () -> {
+        item((over ? "✓  " : "○  ") + "Voltar sozinho e abrir ao ligar", over ? "Ativado" : "Toque pra permitir em Sobrepor a outros apps", () -> {
             try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
             catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
         });
+        note("Problemas");
+        item("Esquecer qual é o Spotify da multimídia", "Use se ele tocar no lugar errado", () -> {
+            localDevice = null; device = null;
+            cfg().edit().remove("local").remove("device").apply();
+            toast("Pronto. Dê play na multimídia pra ele reconhecer de novo.");
+        });
         item("Atualizar esta tela", null, this::showSettings);
-        note("Diagnóstico (tire uma foto com o Bluetooth tocando):");
+        note("Diagnóstico do Bluetooth (tire uma foto com ele tocando):");
         List<android.media.session.MediaController> all = sessions();
         if (all.isEmpty()) note(listenerAllowed() ? "Nenhum player visível pro app." : "Sem permissão ainda.");
         for (android.media.session.MediaController c : all) {
@@ -1192,6 +1252,15 @@ public class MainActivity extends Activity {
             note(c.getPackageName() + (isPlayingState(c) ? "  [tocando]  " : "  [parado]  ")
                 + (m == null ? "sem informações" : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)));
         }
+    }
+    private void setMode(String m) {
+        mode = m;
+        cfg().edit().putString("mode", m).apply();
+        transferAt = 0;
+        if (m.equals("spotify")) { if (btMode) leaveBluetooth(); }
+        else if (m.equals("bt")) { if (!btMode) waitingBt(); }
+        showSettings();
+        io.execute(this::refresh);
     }
 
     private void maybeSetup() {
@@ -1356,14 +1425,14 @@ public class MainActivity extends Activity {
                 item(songName, artists(s), art(s), () -> {
                     playUris(Collections.singletonList(u), 0);
                     int seq = radioSeq;
-                    radio.execute(() -> buildRadio(seq, u, songName, mainArtist));
+                    radio.execute(() -> buildRadio(seq, u, songName, mainArtist, false));
                 });
             }
         });
     }
     // O Spotify não continua sozinho depois de uma faixa avulsa iniciada pela API,
     // então a sequência de parecidas é montada aqui (rádio do artista no Deezer).
-    private void buildRadio(int seq, String seed, String songName, String mainArtist) {
+    private void buildRadio(int seq, String seed, String songName, String mainArtist, boolean announce) {
         try {
             LinkedHashSet<String> uris = new LinkedHashSet<>();
             uris.add(seed);
@@ -1395,7 +1464,7 @@ public class MainActivity extends Activity {
                         if (!hit.getJSONObject(k).optString("name").equalsIgnoreCase(songName)) uris.add(hit.getJSONObject(k).getString("uri"));
                 }
             }
-            if (uris.size() < 2 || seq != radioSeq || btMode) return;
+            if (uris.size() < 2 || seq != radioSeq || btMode) { if (announce && seq == radioSeq) toast("Não achei músicas parecidas"); return; }
             cmd.execute(() -> {
                 try {
                     if (seq != radioSeq || btMode) return;
@@ -1412,7 +1481,7 @@ public class MainActivity extends Activity {
                     boolean isPlaying = j.optBoolean("is_playing");
                     long pos = j.optLong("progress_ms"), dur = it.optLong("duration_ms");
                     boolean ended = !isPlaying && (pos < 1500 || dur - pos < 3000);
-                    if (!isPlaying && !ended) {
+                    if (!isPlaying && !ended && !announce) {
                         // pausada pelo usuário no meio: enfileira sem dar play
                         int n = 0;
                         for (String u : uris) if (n++ > 0) sp.api("POST", "/me/player/queue?uri=" + Uri.encode(u), null);
@@ -1424,6 +1493,7 @@ public class MainActivity extends Activity {
                     JSONObject body = new JSONObject().put("uris", list);
                     if (!ended) body.put("position_ms", pos);
                     withDevice("PUT", "/me/player/play", body.toString());
+                    if (announce) toast("Rádio de " + mainArtist + " tocando");
                     ui.post(this::refreshSoon);
                 } catch (Exception ignored) { }
             });
@@ -1438,6 +1508,71 @@ public class MainActivity extends Activity {
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         }
         return new JSONObject(out.toString("UTF-8"));
+    }
+
+    private void startRadio() {
+        String u = uri, n = curName, a = curArtist;
+        if (btMode) { toast("A rádio só funciona com música do Spotify"); return; }
+        if (u == null || a == null || a.isEmpty()) { toast("Toque uma música primeiro"); return; }
+        int seq = ++radioSeq;
+        toast("Montando a rádio de " + a + "…");
+        radio.execute(() -> buildRadio(seq, u, n, a, true));
+    }
+    private void openWifi() {
+        try { startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)); }
+        catch (Exception e) {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS)); }
+            catch (Exception e2) { toast("Sua multimídia não abre os ajustes de Wi-Fi por aqui"); }
+        }
+    }
+
+    private android.content.SharedPreferences cfg() { return getSharedPreferences("spotify", MODE_PRIVATE); }
+    private void setLocal(String id) {
+        if (id == null || id.equals(localDevice)) return;
+        localDevice = id;
+        cfg().edit().putString("local", id).apply();
+    }
+    private void waitingBt() {
+        hasTrack = false;
+        message(listenerAllowed() ? "Aguardando música do Bluetooth…" : "Ative a música do Bluetooth em Ajustes", null, null);
+    }
+    private void mark(boolean play) {
+        long now = System.currentTimeMillis();
+        android.content.SharedPreferences c = cfg();
+        if (play && now - lastMark < 20000 && !c.getBoolean("userPaused", false)) return;
+        lastMark = now;
+        c.edit().putBoolean("userPaused", !play).putLong("lastPlayAt", now)
+            .putString("lastSource", btMode ? "bt" : "spotify").apply();
+    }
+    private boolean online() {
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        android.net.NetworkInfo n = cm == null ? null : cm.getActiveNetworkInfo();
+        return n != null && n.isConnected();
+    }
+    private void maybeAutoResume() {
+        android.content.SharedPreferences c = cfg();
+        long now = System.currentTimeMillis();
+        if (!sp.loggedIn() || !c.getBoolean("autoResume", true) || c.getBoolean("userPaused", false)) return;
+        long last = c.getLong("lastPlayAt", 0);
+        if (last == 0 || now - last > 12L * 3600 * 1000 || Math.abs(now - c.getLong("resumeTried", 0)) < 3 * 60 * 1000) return;
+        if (playing || (btMode && bt != null && isPlayingState(bt))) return;
+        String src = c.getString("lastSource", "spotify");
+        c.edit().putLong("resumeTried", now).apply();
+        if (mode.equals("bt") || (!mode.equals("spotify") && src.equals("bt"))) {
+            pendingBt = SystemClock.elapsedRealtime() + 90000;
+            return;
+        }
+        cmd.execute(() -> {
+            try {
+                for (int k = 0; k < 25 && !online(); k++) Thread.sleep(2000);
+                if (!online()) return;
+                Spotify.Res r = sp.api("GET", "/me/player", null);
+                if (r.code == 200 && new JSONObject(r.body).optBoolean("is_playing")) return;
+                ui.post(() -> { playing = true; holdPlay = SystemClock.elapsedRealtime() + 8000; paint(); });
+                playAnywhere(null);
+                ui.post(this::refreshSoon);
+            } catch (Exception ignored) { }
+        });
     }
 
     private void voice() {
