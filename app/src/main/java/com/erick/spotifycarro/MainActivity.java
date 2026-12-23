@@ -80,6 +80,8 @@ public class MainActivity extends Activity {
         public void run() {
             if (!visible) return;
             checkBluetooth();
+            if (nightOn) nightSync(false);
+            motionCheck();
             long now = SystemClock.elapsedRealtime();
             if (playing && !seeking) progress = Math.min(duration, progress + now - tickAt);
             tickAt = now;
@@ -110,7 +112,8 @@ public class MainActivity extends Activity {
     }
     @Override protected void onPause() { visible = false; ui.removeCallbacks(poll); ui.removeCallbacks(tick); super.onPause(); }
     @Override public void onBackPressed() {
-        if (panel.getVisibility() == View.VISIBLE) back.run(); else super.onBackPressed();
+        if (nightOn) leaveNight();
+        else if (panel.getVisibility() == View.VISIBLE) back.run(); else super.onBackPressed();
     }
 
     private void callback(Intent i) {
@@ -146,6 +149,7 @@ public class MainActivity extends Activity {
         int gap = (int) (h * .07f);
         int size = Math.min(h - 2 * gap, (int) (w * .42f));
         FrameLayout root = new FrameLayout(this);
+        rootFl = root;
         root.setBackgroundColor(0xFF111111);
         bg = new ImageView(this);
         bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -306,8 +310,9 @@ public class MainActivity extends Activity {
 
         LinearLayout tools = new LinearLayout(this);
         int tb = (int) (h * .1f), tg = (int) (h * .055f);
+        tools.addView(button(R.drawable.ic_moon, tb, tg, v -> enterNight()), new LinearLayout.LayoutParams(tb, tb));
         tools.addView(button(R.drawable.ic_radio, tb, tg, v -> startRadio()), new LinearLayout.LayoutParams(tb, tb));
-        tools.addView(button(R.drawable.ic_wifi, tb, tg, v -> openWifi()), new LinearLayout.LayoutParams(tb, tb));
+        tools.addView(button(R.drawable.ic_wifi, tb, tg, v -> showWifi()), new LinearLayout.LayoutParams(tb, tb));
         tools.addView(button(R.drawable.ic_settings, tb, tg, v -> showSettings()), new LinearLayout.LayoutParams(tb, tb));
         FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         tp.setMargins(0, (int) (h * .012f), (int) (h * .05f), 0);
@@ -892,11 +897,7 @@ public class MainActivity extends Activity {
     }
     private void skip(String path, int key) {
         progress = 0; tickAt = SystemClock.elapsedRealtime(); drawTime();
-        if (btMode && bt != null) {
-            if (key == KeyEvent.KEYCODE_MEDIA_NEXT) bt.getTransportControls().skipToNext();
-            else bt.getTransportControls().skipToPrevious();
-            return;
-        }
+        if (btMode && bt != null) { btSkip(key); return; }
         if (playing && device != null && device.equals(localDevice)) {
             mediaKey(key);
             refreshSoon();
@@ -1213,45 +1214,509 @@ public class MainActivity extends Activity {
     }
     private void showSettings() {
         open("Ajustes", false, this::close);
-        note("De onde vem a música");
+        section("De onde vem a música");
+        LinearLayout g = group();
         String[][] opts = {
             {"auto", "Automático", "Usa o que estiver tocando"},
             {"spotify", "Spotify da multimídia", "Ignora o celular e toca sempre aqui"},
             {"bt", "Só Bluetooth", "Mostra apenas a música que vem do celular"}};
-        for (String[] o : opts) item((mode.equals(o[0]) ? "●  " : "○  ") + o[1], o[2], () -> setMode(o[0]));
-        note("Ao ligar o carro");
-        boolean on = cfg().getBoolean("autoResume", true);
-        item((on ? "✓  " : "○  ") + "Continuar a música de onde parou", on ? "Ativado" : "Desativado", () -> {
-            cfg().edit().putBoolean("autoResume", !on).apply();
-            showSettings();
-        });
-        note("Internet");
-        item("Conectar ao Wi-Fi", "Escolha o hotspot do celular", this::openWifi);
-        note("Permissões");
+        for (String[] o : opts) row(g, R.drawable.ic_radio, 0xFF0A84FF, o[1], o[2], mode.equals(o[0]) ? tick() : null, () -> setMode(o[0]));
+
+        section("Ao ligar o carro");
+        g = group();
+        switchRow(g, R.drawable.ic_play, 0xFF34C759, "Continuar a música", "Retoma de onde parou quando o carro liga", cfg().getBoolean("autoResume", true),
+            v -> cfg().edit().putBoolean("autoResume", v).apply());
+
+        section("Tela");
+        g = group();
+        switchRow(g, R.drawable.ic_library, 0xFFBF5AF2, "Capa em movimento", "Movimento suave na capa e no fundo enquanto toca", cfg().getBoolean("animCover", true),
+            v -> { cfg().edit().putBoolean("animCover", v).apply(); motionCheck(); });
+        row(g, R.drawable.ic_moon, 0xFF5E5CE6, "Modo noturno", "Tela preta com o nome da música e a hora", chev(), this::enterNight);
+
+        section("Internet");
+        g = group();
+        String cur = currentSsid();
+        row(g, R.drawable.ic_wifi, 0xFF0A84FF, "Wi-Fi", "Escolha o hotspot do celular", cur.isEmpty() ? chev() : valueChev(cur), this::showWifi);
+
+        section("Permissões");
+        g = group();
         boolean bl = listenerAllowed(), over = android.provider.Settings.canDrawOverlays(this);
-        item((bl ? "✓  " : "○  ") + "Música do Bluetooth", bl ? "Ativado" : "Toque pra permitir em Acesso a notificações", () -> {
+        row(g, R.drawable.ic_settings, 0xFFFF9F0A, "Música do Bluetooth", bl ? "Ativado" : "Toque para permitir em Acesso a notificações", bl ? tick() : chev(), () -> {
             try { startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); }
             catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
         });
-        item((over ? "✓  " : "○  ") + "Voltar sozinho e abrir ao ligar", over ? "Ativado" : "Toque pra permitir em Sobrepor a outros apps", () -> {
+        row(g, R.drawable.ic_settings, 0xFFFF9F0A, "Voltar sozinho e abrir ao ligar", over ? "Ativado" : "Toque para permitir em Sobrepor a outros apps", over ? tick() : chev(), () -> {
             try { startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
             catch (Exception e) { toast("Sua multimídia não abre essa tela de ajustes"); }
         });
-        note("Problemas");
-        item("Esquecer qual é o Spotify da multimídia", "Use se ele tocar no lugar errado", () -> {
+        boolean loc = locOk();
+        row(g, R.drawable.ic_settings, 0xFFFF9F0A, "Localização (lista de Wi-Fi)", loc ? "Ativado" : "O Android exige para listar as redes", loc ? tick() : chev(), () -> {
+            if (!loc && Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION}, 78);
+        });
+
+        section("Problemas");
+        g = group();
+        row(g, R.drawable.ic_settings, 0xFF8E8E93, "Esquecer qual é o Spotify da multimídia", "Use se ele tocar no lugar errado", chev(), () -> {
             localDevice = null; device = null;
             cfg().edit().remove("local").remove("device").apply();
             toast("Pronto. Dê play na multimídia pra ele reconhecer de novo.");
         });
-        item("Atualizar esta tela", null, this::showSettings);
-        note("Diagnóstico do Bluetooth (tire uma foto com ele tocando):");
+        row(g, R.drawable.ic_settings, 0xFF8E8E93, "Atualizar esta tela", null, null, this::showSettings);
+
+        section("Diagnóstico do Bluetooth");
+        g = group();
         List<android.media.session.MediaController> all = sessions();
-        if (all.isEmpty()) note(listenerAllowed() ? "Nenhum player visível pro app." : "Sem permissão ainda.");
+        if (all.isEmpty()) row(g, 0, 0, listenerAllowed() ? "Nenhum player visível pro app" : "Sem permissão ainda", "Tire uma foto desta tela com a música tocando", null, null);
         for (android.media.session.MediaController c : all) {
             android.media.MediaMetadata m = c.getMetadata();
-            note(c.getPackageName() + (isPlayingState(c) ? "  [tocando]  " : "  [parado]  ")
-                + (m == null ? "sem informações" : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)));
+            row(g, 0, 0, c.getPackageName(), (isPlayingState(c) ? "Tocando · " : "Parado · ") + (m == null ? "sem informações" : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)), null, null);
         }
+    }
+
+    // ------------------------------------------------------------------ componentes estilo iOS
+    private void section(String t) {
+        TextView v = text(h * .028f, 0x8CFFFFFF, 1);
+        v.setText(t.toUpperCase(new Locale("pt", "BR")));
+        v.setLetterSpacing(.06f);
+        v.setPadding(h / 40, h / 22, 0, h / 75);
+        list.addView(v);
+    }
+    private LinearLayout group() {
+        LinearLayout g = new LinearLayout(this);
+        g.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0xFF1C1C1E); d.setCornerRadius(h * .035f);
+        g.setBackground(d);
+        g.setClipToOutline(true);
+        list.addView(g, new LinearLayout.LayoutParams(-1, -2));
+        return g;
+    }
+    private TextView tick() {
+        TextView t = text(h * .055f, 0xFF0A84FF, 1);
+        t.setText("✓");
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+    private TextView chev() {
+        TextView t = text(h * .06f, 0x59FFFFFF, 1);
+        t.setText("›");
+        return t;
+    }
+    private View valueChev(String value) {
+        LinearLayout l = new LinearLayout(this);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        TextView a = text(h * .036f, 0x8CFFFFFF, 1);
+        a.setText(value);
+        a.setMaxWidth((int) (h * .5f));
+        l.addView(a);
+        TextView c = chev();
+        c.setPadding(h / 60, 0, 0, 0);
+        l.addView(c);
+        return l;
+    }
+    private View row(LinearLayout g, int icon, int tile, String title, String sub, View trailing, Runnable r) {
+        if (g.getChildCount() > 0) {
+            View div = new View(this);
+            div.setBackgroundColor(0x1FFFFFFF);
+            LinearLayout.LayoutParams dp = new LinearLayout.LayoutParams(-1, 1);
+            dp.leftMargin = icon != 0 ? (int) (h * .135f) : h / 40;
+            g.addView(div, dp);
+        }
+        LinearLayout v = new LinearLayout(this);
+        v.setGravity(Gravity.CENTER_VERTICAL);
+        v.setPadding(h / 40, h / 50, h / 32, h / 50);
+        v.setMinimumHeight((int) (h * .125f));
+        if (icon != 0) {
+            FrameLayout t = new FrameLayout(this);
+            GradientDrawable tb = new GradientDrawable();
+            tb.setColor(tile); tb.setCornerRadius(h * .02f);
+            t.setBackground(tb);
+            ImageView gl = new ImageView(this);
+            gl.setImageResource(icon);
+            int gs = (int) (h * .052f);
+            t.addView(gl, new FrameLayout.LayoutParams(gs, gs, Gravity.CENTER));
+            int ts = (int) (h * .075f);
+            v.addView(t, new LinearLayout.LayoutParams(ts, ts));
+        }
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(icon != 0 ? h / 40 : 0, 0, h / 60, 0);
+        TextView a = text(h * .041f, Color.WHITE, 2);
+        a.setText(title);
+        words.addView(a);
+        if (sub != null && !sub.isEmpty()) {
+            TextView b = text(h * .03f, 0x8CFFFFFF, 2);
+            b.setText(sub);
+            words.addView(b);
+        }
+        v.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        if (trailing != null) v.addView(trailing, new LinearLayout.LayoutParams(-2, -2));
+        if (r != null) {
+            v.setOnTouchListener((x, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) x.setAlpha(.55f);
+                else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) x.setAlpha(1f);
+                return false;
+            });
+            v.setOnClickListener(x -> r.run());
+        }
+        g.addView(v, new LinearLayout.LayoutParams(-1, -2));
+        return v;
+    }
+    private void switchRow(LinearLayout g, int icon, int tile, String title, String sub, boolean on, Ui.OnToggle l) {
+        final Ui.IosSwitch sw = new Ui.IosSwitch(this, (int) (h * .06f), on, l);
+        View r = row(g, icon, tile, title, sub, sw, null);
+        r.setOnClickListener(x -> sw.toggle());
+    }
+
+    // ------------------------------------------------------------------ Wi-Fi
+    private LinearLayout wifiNets;
+    private android.net.wifi.WifiManager wm() {
+        return (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+    }
+    private boolean locOk() {
+        return Build.VERSION.SDK_INT < 23 || checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        if (code == 77) showWifi();
+        else if (code == 78) showSettings();
+    }
+    private String currentSsid() {
+        try {
+            android.net.wifi.WifiManager w = wm();
+            if (w == null || !w.isWifiEnabled()) return "";
+            android.net.wifi.WifiInfo i = w.getConnectionInfo();
+            if (i == null || i.getSupplicantState() != android.net.wifi.SupplicantState.COMPLETED) return "";
+            String n = i.getSSID();
+            if (n == null || n.contains("unknown ssid")) return "";
+            return n.replace("\"", "");
+        } catch (Throwable e) { return ""; }
+    }
+    private void showWifi() {
+        int t = open("Wi-Fi", false, this::close);
+        android.net.wifi.WifiManager w = wm();
+        if (w == null) { note("Esta multimídia não tem Wi-Fi."); return; }
+        LinearLayout g = group();
+        final boolean on = w.isWifiEnabled();
+        final Ui.IosSwitch sw = new Ui.IosSwitch(this, (int) (h * .06f), on, v -> {
+            try { w.setWifiEnabled(v); } catch (Throwable e) { toast("O Android não deixou mudar o Wi-Fi"); }
+            ui.postDelayed(() -> { if (t == panelToken) showWifi(); }, 1400);
+        });
+        View r = row(g, R.drawable.ic_wifi, 0xFF0A84FF, "Wi-Fi", on ? (currentSsid().isEmpty() ? "Ligado" : "Conectado a " + currentSsid()) : "Desligado", sw, null);
+        r.setOnClickListener(x -> sw.toggle());
+        if (!on) return;
+        if (!locOk()) {
+            section("Permissão");
+            LinearLayout g2 = group();
+            row(g2, R.drawable.ic_settings, 0xFFFF9F0A, "Permitir localização", "O Android exige isso para listar as redes", chev(), () -> {
+                if (Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION}, 77);
+            });
+            return;
+        }
+        section("Redes disponíveis");
+        wifiNets = group();
+        fillWifi(t);
+        scanLoop(t);
+        section("Se não conectar");
+        LinearLayout g3 = group();
+        row(g3, R.drawable.ic_settings, 0xFF8E8E93, "Abrir ajustes do Android", "Tela padrão do sistema", chev(), this::openWifi);
+    }
+    private void scanLoop(int t) {
+        if (t != panelToken) return;
+        try { wm().startScan(); } catch (Throwable ignored) { }
+        ui.postDelayed(() -> { if (t == panelToken && wifiNets != null) fillWifi(t); }, 2500);
+        ui.postDelayed(() -> scanLoop(t), 8000);
+    }
+    private void fillWifi(int t) {
+        if (t != panelToken || wifiNets == null) return;
+        wifiNets.removeAllViews();
+        android.net.wifi.WifiManager w = wm();
+        List<android.net.wifi.ScanResult> rs = null;
+        try { rs = w.getScanResults(); } catch (Throwable ignored) { }
+        String cur = currentSsid();
+        Map<String, android.net.wifi.ScanResult> best = new LinkedHashMap<>();
+        if (rs != null) for (android.net.wifi.ScanResult x : rs) {
+            if (x.SSID == null || x.SSID.isEmpty()) continue;
+            android.net.wifi.ScanResult o = best.get(x.SSID);
+            if (o == null || o.level < x.level) best.put(x.SSID, x);
+        }
+        Map<String, Integer> saved = new HashMap<>();
+        try {
+            List<android.net.wifi.WifiConfiguration> cf = w.getConfiguredNetworks();
+            if (cf != null) for (android.net.wifi.WifiConfiguration c : cf) if (c.SSID != null) saved.put(c.SSID.replace("\"", ""), c.networkId);
+        } catch (Throwable ignored) { }
+        List<android.net.wifi.ScanResult> sorted = new ArrayList<>(best.values());
+        final String fc = cur;
+        Collections.sort(sorted, (a, b) -> {
+            if (a.SSID.equals(fc) != b.SSID.equals(fc)) return a.SSID.equals(fc) ? -1 : 1;
+            return b.level - a.level;
+        });
+        if (sorted.isEmpty()) {
+            TextView e = text(h * .036f, 0x8CFFFFFF, 2);
+            e.setText("Procurando redes…");
+            e.setPadding(h / 30, h / 30, h / 30, h / 30);
+            wifiNets.addView(e);
+            return;
+        }
+        for (android.net.wifi.ScanResult x : sorted) {
+            final String ssid = x.SSID, caps = x.capabilities == null ? "" : x.capabilities;
+            final boolean secured = caps.contains("WPA") || caps.contains("WEP") || caps.contains("PSK") || caps.contains("SAE") || caps.contains("EAP");
+            final boolean conn = ssid.equals(cur);
+            final Integer sid = saved.get(ssid);
+            int lv = android.net.wifi.WifiManager.calculateSignalLevel(x.level, 5);
+            LinearLayout tr = new LinearLayout(this);
+            tr.setGravity(Gravity.CENTER_VERTICAL);
+            if (conn) {
+                TextView ck = tick();
+                ck.setPadding(0, 0, h / 50, 0);
+                tr.addView(ck);
+            }
+            tr.addView(new Ui.Signal(this, (int) (h * .05f), lv, secured));
+            String sub = conn ? "Conectado" : sid != null ? "Salva" : secured ? "Protegida" : "Aberta";
+            row(wifiNets, R.drawable.ic_wifi, conn ? 0xFF34C759 : 0xFF3A3A3C, ssid, sub, tr, () -> tapWifi(ssid, caps, secured, conn, sid == null ? -1 : sid));
+        }
+    }
+    private void tapWifi(String ssid, String caps, boolean secured, boolean conn, int savedId) {
+        if (conn) { showWifiNet(ssid, savedId); return; }
+        if (savedId >= 0) { connectWifi(ssid, caps, secured, null, savedId); return; }
+        if (secured) showWifiPass(ssid, caps);
+        else connectWifi(ssid, caps, false, null, -1);
+    }
+    private void showWifiNet(String ssid, int savedId) {
+        open(ssid, false, this::showWifi);
+        LinearLayout g = group();
+        row(g, R.drawable.ic_wifi, 0xFF34C759, "Conectado", ssid, tick(), null);
+        section("Opções");
+        g = group();
+        row(g, R.drawable.ic_wifi, 0xFF8E8E93, "Desconectar", "Mantém a rede salva", null, () -> {
+            try { wm().disconnect(); } catch (Throwable ignored) { }
+            ui.postDelayed(this::showWifi, 700);
+        });
+        row(g, R.drawable.ic_wifi, 0xFFFF453A, "Esquecer esta rede", "Apaga a senha salva", null, () -> {
+            try { if (savedId >= 0) wm().removeNetwork(savedId); wm().saveConfiguration(); } catch (Throwable ignored) { }
+            ui.postDelayed(this::showWifi, 700);
+        });
+    }
+    private void showWifiPass(String ssid, String caps) {
+        open("Senha", false, this::showWifi);
+        LinearLayout g = group();
+        TextView n = text(h * .046f, Color.WHITE, 1);
+        n.setTypeface(Typeface.DEFAULT_BOLD);
+        n.setText(ssid);
+        n.setPadding(h / 30, h / 40, h / 30, h / 90);
+        g.addView(n);
+        TextView hint = text(h * .03f, 0x8CFFFFFF, 1);
+        hint.setText(caps.contains("WEP") ? "Rede protegida (WEP)" : "Rede protegida");
+        hint.setPadding(h / 30, 0, h / 30, h / 60);
+        g.addView(hint);
+        View div = new View(this);
+        div.setBackgroundColor(0x1FFFFFFF);
+        g.addView(div, new LinearLayout.LayoutParams(-1, 1));
+        final EditText pw = new EditText(this);
+        pw.setHint("Senha da rede");
+        pw.setHintTextColor(0x66FFFFFF);
+        pw.setTextColor(Color.WHITE);
+        pw.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, h * .046f);
+        pw.setSingleLine();
+        pw.setBackgroundColor(Color.TRANSPARENT);
+        pw.setPadding(h / 30, h / 40, h / 30, h / 40);
+        pw.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pw.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        g.addView(pw, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout g2 = group();
+        final Ui.IosSwitch sw = new Ui.IosSwitch(this, (int) (h * .06f), false, v -> {
+            int sel = pw.getSelectionStart();
+            pw.setInputType(InputType.TYPE_CLASS_TEXT | (v ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            pw.setSelection(Math.max(0, sel));
+        });
+        View r = row(g2, 0, 0, "Mostrar senha", null, sw, null);
+        r.setOnClickListener(x -> sw.toggle());
+        final Runnable go = () -> {
+            String p = pw.getText().toString();
+            boolean wep = caps.contains("WEP");
+            if (p.length() < (wep ? 5 : 8)) { toast(wep ? "A senha WEP tem pelo menos 5 caracteres" : "A senha precisa ter pelo menos 8 caracteres"); return; }
+            hideKeyboardFrom(pw);
+            connectWifi(ssid, caps, true, p, -1);
+        };
+        pw.setOnEditorActionListener((tv, id, e) -> { go.run(); return true; });
+        TextView btn = pill("Conectar", 0xFF0A84FF, Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setOnClickListener(x -> go.run());
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, -2);
+        bp.topMargin = h / 40;
+        list.addView(btn, bp);
+        pw.requestFocus();
+        ui.postDelayed(() -> ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(pw, 0), 300);
+    }
+    private void hideKeyboardFrom(View v) {
+        ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(v.getWindowToken(), 0);
+    }
+    private void connectWifi(String ssid, String caps, boolean secured, String pass, int savedId) {
+        final int t = open("Wi-Fi", false, this::showWifi);
+        TextView a = text(h * .05f, Color.WHITE, 2);
+        a.setGravity(Gravity.CENTER);
+        a.setText("Conectando a " + ssid + "…");
+        a.setPadding(0, h / 5, 0, h / 30);
+        list.addView(a, new LinearLayout.LayoutParams(-1, -2));
+        ProgressBar pb = new ProgressBar(this);
+        list.addView(pb, new LinearLayout.LayoutParams(-1, (int) (h * .12f)));
+        io.execute(() -> {
+            String msg;
+            try {
+                android.net.wifi.WifiManager w = wm();
+                int id = savedId;
+                if (id < 0 || pass != null) {
+                    android.net.wifi.WifiConfiguration c = new android.net.wifi.WifiConfiguration();
+                    c.SSID = "\"" + ssid + "\"";
+                    if (!secured) c.allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.NONE);
+                    else if (caps.contains("WEP")) {
+                        c.allowedKeyManagement.set(android.net.wifi.WifiConfiguration.KeyMgmt.NONE);
+                        c.wepKeys[0] = "\"" + pass + "\"";
+                        c.wepTxKeyIndex = 0;
+                    } else c.preSharedKey = "\"" + pass + "\"";
+                    if (savedId >= 0) w.removeNetwork(savedId);
+                    id = w.addNetwork(c);
+                }
+                if (id < 0) msg = "O Android não deixou salvar essa rede. Tente em \"Abrir ajustes do Android\".";
+                else {
+                    w.disconnect();
+                    w.enableNetwork(id, true);
+                    w.reconnect();
+                    msg = null;
+                    for (int k = 0; k < 22; k++) {
+                        Thread.sleep(1000);
+                        if (ssid.equals(currentSsid())) { msg = "ok"; break; }
+                    }
+                    if (msg == null) {
+                        msg = secured ? "Não consegui conectar. Confira a senha." : "Não consegui conectar a essa rede.";
+                        if (pass != null) w.removeNetwork(id);
+                    } else { w.saveConfiguration(); msg = "Conectado a " + ssid; }
+                }
+            } catch (Throwable e) { msg = "Erro ao conectar: " + e.getClass().getSimpleName(); }
+            final String m = msg;
+            ui.post(() -> { toast(m); if (t == panelToken) showWifi(); });
+        });
+    }
+
+    // ------------------------------------------------------------------ modo noturno
+    private FrameLayout rootFl, night;
+    private TextView nTitle, nArtist;
+    private boolean nightOn;
+    private void buildNight() {
+        night = new FrameLayout(this);
+        night.setBackgroundColor(0xFF000000);
+        night.setClickable(true);
+        night.setVisibility(View.GONE);
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setGravity(Gravity.CENTER);
+        c.setPadding(h / 5, 0, h / 5, 0);
+        nTitle = text(h * .07f, 0xFF8E8E93, 2);
+        nTitle.setGravity(Gravity.CENTER);
+        nTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        nArtist = text(h * .045f, 0xFF4A4A4C, 1);
+        nArtist.setGravity(Gravity.CENTER);
+        c.addView(nTitle, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, -2);
+        ap.topMargin = h / 60;
+        c.addView(nArtist, ap);
+        night.addView(c, new FrameLayout.LayoutParams(-1, -1));
+        TextClock clk = new TextClock(this);
+        clk.setFormat12Hour("HH:mm"); clk.setFormat24Hour("HH:mm");
+        clk.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, h * .075f);
+        clk.setTextColor(0xFF3A3A3C);
+        clk.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+        clk.setIncludeFontPadding(false);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        cp.bottomMargin = (int) (h * .09f);
+        night.addView(clk, cp);
+        night.setOnClickListener(v -> leaveNight());
+        rootFl.addView(night, new FrameLayout.LayoutParams(-1, -1));
+    }
+    private void enterNight() {
+        close();
+        if (night == null) buildNight();
+        nightOn = true;
+        nightSync(true);
+        night.setAlpha(0f);
+        night.setVisibility(View.VISIBLE);
+        night.bringToFront();
+        night.animate().alpha(1f).setDuration(600);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = 0.03f;
+        getWindow().setAttributes(lp);
+        motionCheck();
+    }
+    private void leaveNight() {
+        if (!nightOn) return;
+        nightOn = false;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        getWindow().setAttributes(lp);
+        night.animate().alpha(0f).setDuration(350).withEndAction(() -> { if (!nightOn) night.setVisibility(View.GONE); });
+    }
+    private void nightSync(boolean force) {
+        if (night == null) return;
+        CharSequence t = hasTrack ? title.getText() : "Nada tocando", a = hasTrack ? artist.getText() : "";
+        if (force || !t.toString().contentEquals(nTitle.getText())) nTitle.setText(t);
+        if (force || !a.toString().contentEquals(nArtist.getText())) nArtist.setText(a);
+    }
+
+    // ------------------------------------------------------------------ capa em movimento
+    private boolean motionOn;
+    private android.animation.ValueAnimator motion;
+    private void motionCheck() {
+        boolean want = cfg().getBoolean("animCover", true) && playing && hasTrack && visible && !nightOn
+            && panel.getVisibility() != View.VISIBLE && player.getVisibility() == View.VISIBLE;
+        if (want && !motionOn) {
+            motionOn = true;
+            motion = android.animation.ValueAnimator.ofFloat(0f, 1f);
+            motion.setDuration(9000);
+            motion.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            motion.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            motion.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+            motion.addUpdateListener(an -> {
+                float f = (Float) an.getAnimatedValue();
+                float sc = 1.12f + .09f * f;
+                for (ImageView v : new ImageView[]{bg, bgNext}) {
+                    v.setScaleX(sc); v.setScaleY(sc);
+                    v.setTranslationX((f - .5f) * dp(30));
+                    v.setTranslationY((.5f - f) * dp(16));
+                }
+                cover.setScaleX(1f + .03f * f); cover.setScaleY(1f + .03f * f);
+                cover.setTranslationY(-f * dp(5));
+            });
+            motion.start();
+        } else if (!want && motionOn) {
+            motionOn = false;
+            if (motion != null) motion.cancel();
+            for (ImageView v : new ImageView[]{bg, bgNext}) { v.setScaleX(1f); v.setScaleY(1f); v.setTranslationX(0); v.setTranslationY(0); }
+            cover.setScaleX(1f); cover.setScaleY(1f); cover.setTranslationY(0);
+        }
+    }
+
+    // ------------------------------------------------------------------ próxima/anterior pelo Bluetooth
+    private void btSkip(int key) {
+        final android.media.session.MediaController c = bt;
+        final long p0 = btPos, s0 = btStamp;
+        final String k0 = btKey;
+        if (key == KeyEvent.KEYCODE_MEDIA_NEXT) c.getTransportControls().skipToNext();
+        else c.getTransportControls().skipToPrevious();
+        ui.postDelayed(() -> {
+            if (!btMode || bt != c || changedBt(k0, p0, s0)) return;
+            try {
+                c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+                c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+            } catch (Throwable ignored) { }
+            ui.postDelayed(() -> {
+                if (!btMode || bt != c || changedBt(k0, p0, s0)) return;
+                mediaKey(key);
+            }, 1500);
+        }, 1500);
+    }
+    private boolean changedBt(String k0, long p0, long s0) {
+        return !java.util.Objects.equals(k0, btKey) || btPos != p0 || btStamp != s0;
     }
     private void setMode(String m) {
         mode = m;
