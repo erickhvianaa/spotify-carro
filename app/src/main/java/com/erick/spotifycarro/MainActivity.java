@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (!visible) return;
             checkBluetooth();
+            wakeCheck();
             if (nightOn) nightSync(false);
             motionCheck();
             long now = SystemClock.elapsedRealtime();
@@ -97,6 +98,12 @@ public class MainActivity extends Activity {
         localDevice = getSharedPreferences("spotify", MODE_PRIVATE).getString("local", null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         mode = cfg().getString("mode", "auto");
+        if (!wkRx) {
+            wkRx = true;
+            android.content.IntentFilter wf = new android.content.IntentFilter();
+            wf.addAction(Intent.ACTION_SCREEN_OFF); wf.addAction(Intent.ACTION_SCREEN_ON); wf.addAction(Intent.ACTION_USER_PRESENT);
+            registerReceiver(wakeRx, wf);
+        }
         build();
         if (mode.equals("bt")) waitingBt(); else restoreLast();
         callback(getIntent());
@@ -104,6 +111,7 @@ public class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
     @Override protected void onResume() {
         super.onResume(); visible = true;
+        wakeCheck();
         maybeAutoResume();
         maybeSetup();
         tickAt = SystemClock.elapsedRealtime();
@@ -1231,7 +1239,7 @@ public class MainActivity extends Activity {
         g = group();
         switchRow(g, R.drawable.ic_library, 0xFFBF5AF2, "Capa em movimento", "Movimento suave na capa e no fundo enquanto toca", cfg().getBoolean("animCover", true),
             v -> { cfg().edit().putBoolean("animCover", v).apply(); motionCheck(); });
-        row(g, R.drawable.ic_moon, 0xFF5E5CE6, "Modo noturno", "Tela preta com o nome da música e a hora", chev(), this::enterNight);
+        row(g, R.drawable.ic_moon, 0xFF5E5CE6, "Modo noturno", "Fundo preto com o nome da música e a hora", chev(), this::enterNight);
 
         section("Internet");
         g = group();
@@ -1600,6 +1608,37 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ modo noturno
+    private long wkBase, askedAt, offAt;
+    private boolean wkRx;
+    /** Quando o carro liga (saiu do standby), pede à Sandero Launcher para fazer a animação de abertura antes de voltar pra cá. */
+    private void wakeCheck() {
+        long now = SystemClock.elapsedRealtime(), up = SystemClock.uptimeMillis();
+        if (wkBase != 0 && ((now - up) - wkBase) >= 45000L) askLauncher("standby");
+        wkBase = now - up;
+    }
+    private void askLauncher(String why) {
+        long now = SystemClock.elapsedRealtime();
+        if (askedAt != 0 && now - askedAt < 30000L) return;
+        if (!cfg().getBoolean("launcherWake", true)) return;
+        try {
+            getPackageManager().getPackageInfo("br.com.sandero.launcher", 0);
+            askedAt = now;
+            Intent i = new Intent("br.com.sandero.launcher.WAKE_SPLASH");
+            i.setClassName("br.com.sandero.launcher", "br.com.sandero.launcher.MainActivity");
+            i.putExtra("from", getPackageName());
+            i.putExtra("why", why);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
+        } catch (Throwable ignored) { }
+    }
+    private final android.content.BroadcastReceiver wakeRx = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context c, Intent i) {
+            String a = i.getAction();
+            long now = SystemClock.elapsedRealtime();
+            if (Intent.ACTION_SCREEN_OFF.equals(a)) offAt = now;
+            else if (offAt != 0 && now - offAt >= 45000L) { offAt = 0; askLauncher("tela"); }
+        }
+    };
     private FrameLayout rootFl, night;
     private TextView nTitle, nArtist;
     private boolean nightOn;
@@ -1612,10 +1651,10 @@ public class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         c.setGravity(Gravity.CENTER);
         c.setPadding(h / 5, 0, h / 5, 0);
-        nTitle = text(h * .07f, 0xFF8E8E93, 2);
+        nTitle = text(h * .07f, 0xFFFFFFFF, 2);
         nTitle.setGravity(Gravity.CENTER);
         nTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        nArtist = text(h * .045f, 0xFF4A4A4C, 1);
+        nArtist = text(h * .045f, 0xA6FFFFFF, 1);
         nArtist.setGravity(Gravity.CENTER);
         c.addView(nTitle, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, -2);
@@ -1625,7 +1664,7 @@ public class MainActivity extends Activity {
         TextClock clk = new TextClock(this);
         clk.setFormat12Hour("HH:mm"); clk.setFormat24Hour("HH:mm");
         clk.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, h * .075f);
-        clk.setTextColor(0xFF3A3A3C);
+        clk.setTextColor(0xCCFFFFFF);
         clk.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
         clk.setIncludeFontPadding(false);
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -1643,17 +1682,11 @@ public class MainActivity extends Activity {
         night.setVisibility(View.VISIBLE);
         night.bringToFront();
         night.animate().alpha(1f).setDuration(600);
-        WindowManager.LayoutParams lp = getWindow().getAttributes();
-        lp.screenBrightness = 0.03f;
-        getWindow().setAttributes(lp);
         motionCheck();
     }
     private void leaveNight() {
         if (!nightOn) return;
         nightOn = false;
-        WindowManager.LayoutParams lp = getWindow().getAttributes();
-        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
-        getWindow().setAttributes(lp);
         night.animate().alpha(0f).setDuration(350).withEndAction(() -> { if (!nightOn) night.setVisibility(View.GONE); });
     }
     private void nightSync(boolean force) {
