@@ -6,7 +6,7 @@ android {
         applicationId 'com.erick.spotifycarro'
         minSdk 26
         targetSdk 28
-        versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+        versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
         versionName '0.15'
     }
     signingConfigs {
