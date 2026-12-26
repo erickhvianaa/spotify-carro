@@ -29,6 +29,8 @@ public class MainActivity extends Activity {
     private volatile String localDevice, lastContext;
     private int playSeq;
     private volatile boolean lastSeenActive;
+    private volatile boolean forceWake;
+    private int verifySeq;
     private volatile boolean btMode;
     private android.media.session.MediaController bt;
     private String btKey;
@@ -896,6 +898,20 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) { }
             }), 2500);
         } else command("PUT", path, null, want ? 0 : key);
+        if (want) verifyAudible(seq);
+    }
+    /** Depois do play: se não saiu som de verdade (sessão velha após ligar o carro), acorda o Spotify e retoma do zero. */
+    private void verifyAudible(int seq) {
+        final int vs = ++verifySeq;
+        ui.postDelayed(() -> cmd.execute(() -> {
+            try {
+                if (vs != verifySeq || seq != playSeq || !playing || btMode) return;
+                if (audio().isMusicActive()) return;
+                if (device != null && !device.equals(localDevice)) return;
+                forceWake = true;
+                try { playAnywhere(null); } finally { forceWake = false; }
+            } catch (Exception ignored) { }
+        }), 5000);
     }
     private boolean spotifySessionAlive() {
         if (!listenerAllowed()) return audio().isMusicActive() || progress > 0 && lastSeenActive;
@@ -962,7 +978,7 @@ public class MainActivity extends Activity {
     }
 
     private void playAnywhere(String json) throws Exception {
-        if (json != null || lastSeenActive) {
+        if (json != null || (lastSeenActive && !forceWake)) {
             Spotify.Res r = withDevice("PUT", "/me/player/play", json);
             if (r.ok() || r.code == 403) return;
             if (r.code != 404) { toast("O Spotify não respondeu (" + r.code + ")"); return; }
