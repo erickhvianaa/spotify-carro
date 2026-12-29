@@ -111,6 +111,15 @@ public class MainActivity extends Activity {
         callback(getIntent());
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
+    /** Avisa a Sandero Launcher se o app está na tela (a cor da capa nos LEDs só vale enquanto estiver). */
+    private void tellLauncher(boolean front) {
+        Intent i = new Intent("br.com.sandero.launcher.SPOTIFY_FRONT");
+        i.setClassName("br.com.sandero.launcher", "br.com.sandero.launcher.SpotifyFront");
+        i.putExtra("front", front);
+        sendBroadcast(i);
+    }
+    @Override protected void onStart() { super.onStart(); tellLauncher(true); }
+    @Override protected void onStop() { tellLauncher(false); super.onStop(); }
     @Override protected void onResume() {
         super.onResume(); visible = true;
         wakeCheck();
