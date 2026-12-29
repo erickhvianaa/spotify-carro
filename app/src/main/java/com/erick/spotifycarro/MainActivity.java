@@ -111,13 +111,23 @@ public class MainActivity extends Activity {
         callback(getIntent());
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); callback(i); }
-    /** Avisa a Sandero Launcher se o app está na tela (a cor da capa nos LEDs só vale enquanto estiver). */
-    private void tellLauncher(boolean front) {
+    /** Avisa a Sandero Launcher se o app está na tela e, se pedido, liga/desliga a cor da capa (quem guarda o ajuste é ela). */
+    private void tellLauncher(boolean front) { tellLauncher(front, false); }
+    private void tellLauncher(boolean front, boolean toggle) {
         Intent i = new Intent("br.com.sandero.launcher.SPOTIFY_FRONT");
         i.setClassName("br.com.sandero.launcher", "br.com.sandero.launcher.SpotifyFront");
         i.putExtra("front", front);
-        sendBroadcast(i);
+        i.putExtra("toggle", toggle);
+        sendOrderedBroadcast(i, null, new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent x) {
+                int state = getResultCode();
+                if (lights != null && state > 0) lights.setAlpha(state == 1 ? 1f : 0.4f);
+                if (toggle) toast(state == 1 ? "Luzes na cor da capa: ligado" : state == 2 ? "Luzes na cor da capa: desligado"
+                        : "Atualize a Sandero Launcher para usar este botão");
+            }
+        }, null, 0, null, null);
     }
+    private android.view.View lights;
     @Override protected void onStart() { super.onStart(); tellLauncher(true); }
     @Override protected void onStop() { tellLauncher(false); super.onStop(); }
     @Override protected void onResume() {
@@ -329,6 +339,8 @@ public class MainActivity extends Activity {
 
         LinearLayout tools = new LinearLayout(this);
         int tb = (int) (h * .1f), tg = (int) (h * .055f);
+        lights = button(R.drawable.ic_bulb, tb, tg, v -> tellLauncher(true, true));
+        tools.addView(lights, new LinearLayout.LayoutParams(tb, tb));
         tools.addView(button(R.drawable.ic_moon, tb, tg, v -> enterNight()), new LinearLayout.LayoutParams(tb, tb));
         tools.addView(button(R.drawable.ic_radio, tb, tg, v -> startRadio()), new LinearLayout.LayoutParams(tb, tb));
         tools.addView(button(R.drawable.ic_wifi, tb, tg, v -> showWifi()), new LinearLayout.LayoutParams(tb, tb));
