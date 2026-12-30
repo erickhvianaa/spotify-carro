@@ -192,7 +192,8 @@ public class MainActivity extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(gap, gap, gap, gap);
+        final int side = Math.round(w * 58 / 1280f); // botões virtuais da multimídia, à esquerda
+        row.setPadding(Math.max(gap, side + h / 50), gap, gap, gap);
         cover = new ImageView(this);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable cb = new GradientDrawable();
@@ -335,6 +336,7 @@ public class MainActivity extends Activity {
         lp.topMargin = gap / 3;
         msg.addView(lib, lp);
         msg.setTag(lib);
+        msg.setPadding(side, 0, 0, 0);
         root.addView(msg, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout tools = new LinearLayout(this);
@@ -395,6 +397,7 @@ public class MainActivity extends Activity {
         list.setPadding(gap, 0, gap, gap);
         scroll.addView(list);
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        panel.setPadding(side, 0, 0, 0);
         root.addView(panel, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         if (sp.loggedIn()) message("Conectando…", null, null); else loginScreen();
